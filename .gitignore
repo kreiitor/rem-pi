@@ -1,0 +1,15 @@
+.rem/
+.pi/
+.env
+.env.*
+.npmrc
+node_modules/
+__pycache__/
+*.py[cod]
+*.sqlite*
+*.db
+*.log
+*.gguf
+*.safetensors
+_build/
+eval/
