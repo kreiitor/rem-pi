@@ -65,6 +65,44 @@
 
 `decisionTerms` 和 `acceptance` 都可省略。前者用来判断任务是否关心默认值。在同范围内，关联旧认识的一次默认复查因显式变体而无法采信时，之后的相关任务会收到先测默认的提示。后者声明由 Pi 选择运行的验收命令。命令应以一个 JSON 标量表达验收结果，`artifact` 应为项目内不超过 256 KiB 的普通文件。REM 要求产物在本次操作中发生内容变化，验收前后的内容指纹保持一致。原样重建的产物暂不计为已验收。只有成功退出而没有结构化验收结果时，反馈仍显示未确认。
 
+## 字段和证据依赖
+
+先确认配置读取逻辑。在练习目录创建 `limits.json`，内容为 `{"batch":29,"audit":false}`。在同一目录创建 `reader.cjs`，内容为 `console.log(JSON.stringify(require('./limits.json').batch))`。在 `.rem-probes.json` 中写入以下内容。
+
+```json
+{
+  "version": 1,
+  "probes": [{
+    "id": "batch",
+    "review": true,
+    "terms": ["batch", "批次大小"],
+    "goals": ["导入吞吐"],
+    "decisionTerms": ["默认", "default"],
+    "scopeFiles": ["limits.json", "reader.cjs"],
+    "inputs": {"complete": true, "fields": {"limits.json": ["/batch"]}},
+    "verifierFiles": ["reader.cjs"],
+    "baseline": "node reader.cjs",
+    "triggerCommands": ["npm test"],
+    "verification": {"readOnly": true, "cost": 1, "beforeOverride": true}
+  }]
+}
+```
+
+按上文流程首个动作运行 `node reader.cjs`，批准首次读数后检查 `/rem recall 默认批次大小`。只改 `audit` 时仍可看到 29。将 `batch` 改为 31 后旧值会被隐藏。`/rem why obs1` 可查看采集时的完整文件范围指纹、核验方法指纹和前提来源。
+
+- 未设置 `inputs.complete` 或值不为 `true` 时检查整文件。选定的 JSON 文件必须在 `scopeFiles` 里，其他文件仍逐字节检查。选择器如 `/limits/batch`，只支持对象键，键由字母、数字、下划线、点和短横线组成，最多 8 层。仅支持字符串、安全整数、布尔值和 `null`。缺少字段、重复键、文件不可读或解析失败时不允许据此复用。配置有错误可能使这一轮探针均不可用。
+- `verifierFiles` 是 `scopeFiles` 的子集，按完整文件检查。把读数程序和影响它的脚本列在这里。更换命令或程序后须核对新的测量方式。REM 无法推断漏报的外部条件。环境易变时用 `fresh`。
+- `supports` 可声明其他探针的**基线输出**为前提。写成 `[["runtime", "platform"], ["fallback"]]` 表示第一组须同时满足，也可以由第二组独立支持。引用的三个 ID 须另行声明，不能成环。先测前提并完成所需审批，再测结论。记录只接受测量时已有的依据，输出类型也必须一致。前提范围变化后重测得到相同输出，可以继续使用下游结论。所有路径都失效时保留历史，当前任务只收到复核提示。声明了 `fresh: true` 的读数不可作为其他长期结论的依据。
+- Pi 打开、编辑或写入监控文件，或执行与 `triggerCommands` 完全一致的命令后，REM 更新最多 4 个近期相关探针。`goals` 可补充目标词。触发只影响召回，命中不计作新证据。
+
+## 可选的检查建议
+
+先自行核对项目清单、工作目录和实际程序。项目文件可以改变命令，不能将 ID 白名单当作运行授权。确认命令只读后，在启动 Pi 的环境里设置 `REM_VERIFY_ALLOW=batch`。`REM_VERIFY_BUDGET` 默认 1，设置为 0 只提示未知，设置为 2 还可在有余量时提示先补一条独立前提。多前提组合仍需自行核对，受审批约束的探针须分轮测量。REM 不执行检查，也不限制工作模型在其他授权下调用工具。
+
+`verification` 适用于明确声明的基线。`readOnly` 必填，`cost` 是 1 到 100 的相对代价，`beforeOverride` 表示需要优先保护测量机会。对文件外的默认值设置 `fresh: true`，每轮都需要新证据。即使两次覆盖后都返回 8080，也无法据此确认未覆盖时的默认端口。任何探针在显式变体之后读取的值均不能写成默认值。
+
+可用 `predictions` 给出 2 到 8 个候选假设对同一检查结果的预测。两个假设都预测 8080 时不会建议这个检查。分别预测 8080 和 9000 时，检查能区分二者。排序考虑可区分的假设对占比、任务是否关心默认值、测量时机和代价。不提供预测时使用中性权重。该排序没有统计意义上的置信度。检查失败后本轮不重复建议相同范围的同一检查。
+
 ## npm 解析检查
 
 在 npm 项目根目录创建 `.rem.json`，填入一个已在项目 `package.json` 声明的依赖。下面以 TypeScript 为例。

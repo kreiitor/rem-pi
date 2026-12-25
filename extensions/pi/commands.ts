@@ -2,9 +2,9 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { collectLatestEpisode } from "./episode.ts";
 import { distillEpisode, episodeSources, previewRecallCard, type EngineCall, type recallGeneral } from "./general-memory.ts";
 import { configuredMemoryModel, type MemoryModel } from "./memory-model.ts";
-import { probeScopes, reviewScopes } from "./probes.ts";
+import { conditions, probeScopes, reviewEnvironment } from "./probes.ts";
 import { recallProjectMemory } from "./project-memory.ts";
-import { taskCheckpointsEnabled } from "./settings.ts";
+import { memoryFeatures, taskCheckpointsEnabled } from "./settings.ts";
 
 type JsonObject = Record<string, unknown>;
 type Recall = (prompt: string, call: EngineCall, diagnostics: boolean) => ReturnType<typeof recallGeneral>;
@@ -18,6 +18,21 @@ async function saveLatestEpisode(ctx: ExtensionContext, call: EngineCall) {
 export async function memoryCommand(args: string, ctx: ExtensionContext, sessionId: string, call: EngineCall,
   modelOverride: MemoryModel | undefined, retrieveGeneral: Recall) {
   const [command, value] = args.trim().split(/\s+/, 2);
+  if (args.trim() === "cache clear" && ctx.isIdle()) {
+    const result = await call("vector_cache", { action: "clear" });
+    ctx.ui.notify(JSON.stringify(result));
+    return;
+  }
+  if (command === "dream") {
+    const [, action, keep, retire, extra] = args.trim().split(/\s+/);
+    if (!ctx.isIdle() || (action && (!["merge", "propose"].includes(action) || extra
+      || ![keep, retire].every((id) => /^gm[1-9]\d*$/.test(id ?? ""))))) {
+      throw new Error("Use /rem dream, /rem dream propose gmN gmN or /rem dream merge <keep gmN> <retire gmN> in an idle session.");
+    }
+    const result = await call("dream", { action: action || "preview", keep, retire, consolidate: memoryFeatures().has("dream") });
+    ctx.ui.notify(JSON.stringify(result, null, 2));
+    return;
+  }
   if (command === "probes" && !value) {
     const scopes = probeScopes(ctx.cwd);
     if (!scopes.length) {
@@ -31,7 +46,7 @@ export async function memoryCommand(args: string, ctx: ExtensionContext, session
         results.push({ ...detail, mode: "automatic" });
         continue;
       }
-      const result = await call("recall_memory", { probes: [{ id: probe.id, scope, review: true }] });
+      const result = await call("recall_memory", { probes: [{ id: probe.id, scope, review: true }], conditions: conditions(scopes) });
       const [group] = result.groups as JsonObject[];
       results.push({ ...detail, mode: "review", review: group.review });
     }
@@ -95,11 +110,12 @@ export async function memoryCommand(args: string, ctx: ExtensionContext, session
   if (["draft", "approve", "reject"].includes(command) && /^draft[1-9]\d*$/.test(value ?? "")) {
     const result = await call("review_general_draft", {
       id: value, decision: command === "draft" ? "inspect" : command,
-      ...(command === "approve" ? { review_scopes: reviewScopes(ctx.cwd) } : {}),
+      ...(command === "approve" ? reviewEnvironment(ctx.cwd) : {}),
     });
     const budget = command === "draft" && !result.probe ? previewRecallCard({
       id: String(result.published ?? "gm9999999999999999999"), kind: String(result.kind),
       statement: String(result.statement), scope: String(result.scope), verify: String(result.verify),
+      unknown: typeof result.unknown === "string" ? result.unknown : undefined,
     }) : undefined;
     ctx.ui.notify(JSON.stringify({ ...result, ...(budget ? { recall_budget: budget } : {}) }, null, 2));
     return;
@@ -125,8 +141,9 @@ export async function memoryCommand(args: string, ctx: ExtensionContext, session
     const matched = general?.matches.join("\n");
     const skipped = general?.skipped.map(({ id, bytes, reason }) => `${id} skipped (${reason}, ${bytes} bytes)`).join("\n");
     const rejected = general?.rejected.length ? "Candidates below relevance requirements: " + general.rejected.join(", ") : "";
+    const conflicts = general?.conflicts?.length ? "Excluded by scope or task: " + general.conflicts.join(", ") : "";
     const content = [hint.content, general?.content].filter(Boolean).join("\n\n");
-    ctx.ui.notify([content || "No relevant REM memory for the current scope.", matched, skipped, rejected]
+    ctx.ui.notify([content || "No relevant REM memory for the current scope.", matched, skipped, rejected, conflicts]
       .filter(Boolean).join("\n\n"));
     return;
   }
@@ -150,5 +167,5 @@ export async function memoryCommand(args: string, ctx: ExtensionContext, session
     ctx.ui.notify(JSON.stringify(receipt));
     return;
   }
-  ctx.ui.notify("Usage: /rem setup | /rem on | /rem off | /rem probes | /rem capture | /rem episode <id> | /rem recall <task> | /rem why <id> | /rem forget <id> | /rem sources epN | /rem distill [epN] | /rem drafts | /rem draft draftN | /rem approve draftN | /rem reject draftN | /rem rewrite gmN [epN] | /rem restore <historical gmN> <current gmN> | /rem status | /rem check");
+  ctx.ui.notify("Usage: /rem setup | /rem on | /rem off | /rem probes | /rem capture | /rem episode <id> | /rem recall <task> | /rem why <id> | /rem forget <id> | /rem sources epN | /rem distill [epN] | /rem dream | /rem drafts | /rem draft draftN | /rem approve draftN | /rem reject draftN | /rem rewrite gmN [epN] | /rem restore <historical gmN> <current gmN> | /rem status | /rem check");
 }

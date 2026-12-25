@@ -1,8 +1,16 @@
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { memoryFeatures } from "./settings.ts";
 
 type Scalar = boolean | number | string;
+export type Verification = {
+  readOnly: boolean;
+  fresh: boolean;
+  beforeOverride: boolean;
+  cost: number;
+  predictions: Scalar[];
+};
 export type Acceptance = { command: string; artifact: string; expect: Scalar };
 type Variant = { command: string; expect: Scalar; acceptance?: Acceptance };
 type Probe = {
@@ -10,12 +18,19 @@ type Probe = {
   review: boolean;
   terms: string[];
   decisionTerms: string[];
+  goals: string[];
+  triggerCommands: string[];
   scopeFiles: string[];
   baseline: string;
   variants: Record<string, Variant>;
+  supports: string[][];
+  verifierFiles: string[];
+  fields: Map<string, string[]>;
+  verification?: Verification;
 };
 
-export type ProbeScope = { probe: Probe; scope: string };
+type Basis = { file_scope: string; verifier: string; groups: string[][] };
+export type ProbeScope = { probe: Probe; scope: string; basis: Basis };
 export type ProbeStart = ProbeScope & { variant: string | null; command: string };
 
 function hash(value: string | Buffer) {
@@ -85,6 +100,66 @@ function projectPath(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9_./ -]{1,160}$/.test(value);
 }
 
+function declaredFields(inputs: unknown, files: string[], verifierFiles: string[]) {
+  const result = new Map<string, string[]>();
+  if (inputs === undefined) return result;
+  const spec = record(inputs);
+  if (spec.complete !== true) return result; // Fall back to the whole file for partial declarations.
+  if (Object.keys(spec).some((key) => !["complete", "fields"].includes(key))) throw new Error("Unknown input option.");
+  for (const [path, pointers] of Object.entries(record(spec.fields))) {
+    if (!files.includes(path) || verifierFiles.includes(path) || !path.endsWith(".json")
+      || !Array.isArray(pointers) || !pointers.length || pointers.length > 16 || new Set(pointers).size !== pointers.length
+      || pointers.some((p) => typeof p !== "string" || !/^(?:\/[a-zA-Z0-9_.-]{1,48}){1,8}$/.test(p))) {
+      throw new Error("Invalid REM JSON input. Verifier files must be watched in full.");
+    }
+    result.set(path, [...pointers].sort());
+  }
+  return result;
+}
+
+function verificationRule(value: unknown): Verification | undefined {
+  if (value === undefined) return;
+  const spec = record(value);
+  const { readOnly, fresh = false, beforeOverride = true, cost = 1, predictions = [] } = spec;
+  if (Object.keys(spec).some((key) => !["readOnly", "fresh", "beforeOverride", "cost", "predictions"].includes(key))
+    || typeof readOnly !== "boolean" || typeof fresh !== "boolean" || typeof beforeOverride !== "boolean"
+    || typeof cost !== "number" || !Number.isSafeInteger(cost) || cost < 1 || cost > 100
+    || !Array.isArray(predictions) || predictions.length > 8 || predictions.length === 1 || !predictions.every(isScalar)) {
+    throw new Error("Invalid REM verification policy.");
+  }
+  return { readOnly, fresh, beforeOverride, cost, predictions };
+}
+
+function jsonFingerprint(bytes: Buffer, pointers: string[]) {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const root: unknown = JSON.parse(text);
+  // Reject ambiguous object keys even when different spellings decode to the same name.
+  const objects: Set<string>[] = [];
+  for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
+    if (token[0] === "{") objects.push(new Set());
+    else if (token[0] === "}") objects.pop();
+    else if (token[0].endsWith(":")) {
+      const name = JSON.parse(token[0].slice(0, -1));
+      if (objects.at(-1)!.has(name)) throw new Error("Duplicate JSON input key.");
+      objects.at(-1)!.add(name);
+    }
+  }
+  const values = pointers.map((pointer) => {
+    let value = root;
+    for (const part of pointer.slice(1).split("/")) {
+      if (!value || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, part)) {
+        throw new Error("Missing REM input field.");
+      }
+      value = (value as Record<string, unknown>)[part];
+    }
+    if (value !== null && typeof value === "object" || typeof value === "number" && !Number.isSafeInteger(value)) {
+      throw new Error("REM input fields must be strings, safe integers, booleans or null.");
+    }
+    return [pointer, typeof value, Object.is(value, -0) ? "-0" : value];
+  });
+  return hash(JSON.stringify(values));
+}
+
 export function artifactFingerprint(cwd: string, path: string): string | null | undefined {
   try {
     return hash(readProjectFile(cwd, path, 256 * 1024));
@@ -94,6 +169,7 @@ export function artifactFingerprint(cwd: string, path: string): string | null | 
 }
 
 export function probeScopes(cwd: string): ProbeScope[] {
+  const features = memoryFeatures();
   let content: Buffer;
   try {
     content = readProjectFile(cwd, ".rem-probes.json", 16384);
@@ -143,22 +219,71 @@ export function probeScopes(cwd: string): ProbeScope[] {
       if (commands.has(command)) throw new Error("REM probe commands must be unique.");
       commands.add(command);
     }
-    probes.push({ id, review, terms, decisionTerms, scopeFiles, baseline, variants: rules });
+    const { supports = [], verifierFiles = [], goals = [], triggerCommands = [] } = record(item);
+    if (!validTerms(goals) || !Array.isArray(triggerCommands) || triggerCommands.length > 8
+      || triggerCommands.some((command) => typeof command !== "string" || !commandPattern.test(command))) {
+      throw new Error("Invalid REM trigger.");
+    }
+    if (!Array.isArray(supports) || supports.length > 4 || supports.some((group) =>
+      !Array.isArray(group) || !group.length || group.length > 4 || new Set(group).size !== group.length
+      || group.some((key) => typeof key !== "string" || !namePattern.test(key)))
+      || !Array.isArray(verifierFiles) || verifierFiles.length > 8
+      || verifierFiles.some((file) => !projectPath(file) || !scopeFiles.includes(file))) {
+      throw new Error("Invalid REM probe dependencies.");
+    }
+    const fields = declaredFields(record(item).inputs, scopeFiles, verifierFiles);
+    probes.push({ id, review, terms, decisionTerms, goals, triggerCommands, scopeFiles, baseline, variants: rules,
+      supports, verifierFiles, fields, verification: verificationRule(record(item).verification) });
   }
+  const validated = new Set<string>();
+  function validateGraph(name: string, ancestors: string[]) {
+    if (validated.has(name)) return;
+    const probe = probes.find((item) => item.id === name);
+    if (!probe || ancestors.includes(name)) throw new Error("Missing or cyclic REM probe dependency.");
+    for (const parent of probe.supports.flat()) validateGraph(parent, [...ancestors, name]);
+    validated.add(name);
+  }
+  for (const probe of probes) validateGraph(probe.id, []);
   const scopes: ProbeScope[] = [];
   for (const probe of probes) {
     try {
-      const files = [...new Set(probe.scopeFiles)].sort().map((path) => [path, hash(readProjectFile(cwd, path, 256 * 1024))]);
+      const files: string[][] = [];
+      const inputs: string[][] = [];
+      for (const path of [...new Set(probe.scopeFiles)].sort()) {
+        const bytes = readProjectFile(cwd, path, 256 * 1024);
+        const fingerprint = hash(bytes);
+        files.push([path, fingerprint]);
+        const pointers = features.has("incremental") && probe.fields.get(path);
+        inputs.push(pointers ? [path, "json", jsonFingerprint(bytes, pointers)] : [path, fingerprint]);
+      }
       // Query terms affect retrieval only. Commands, expectations, and watched files define the experiment.
       const measurements = Object.entries(probe.variants).sort().map(([name, { command, expect }]) => [name, { command, expect }]);
-      const scope = hash(JSON.stringify([probe.id, probe.baseline, measurements, files, ...(probe.review ? ["review"] : [])]));
-      scopes.push({ probe, scope });
+      const identity = (dependencies: string[][]) => hash(JSON.stringify([probe.id, probe.baseline, measurements,
+        dependencies, ...(probe.review ? ["review"] : [])]));
+      const fileScope = identity(files);
+      const verifier = hash(JSON.stringify([probe.baseline, files.filter(([path]) => probe.verifierFiles.includes(path))]));
+      const groups = features.has("support") ? probe.supports : [];
+      const fresh = features.has("verify") && probe.verification?.fresh === true;
+      const scope = groups.length || fresh ? hash(JSON.stringify([identity(inputs), groups, fresh])) : identity(inputs);
+      scopes.push({ probe, scope, basis: { file_scope: fileScope, verifier, groups } });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       // A missing scope file means we cannot assume this probe still applies.
     }
   }
   return scopes;
+}
+
+export function conditions(scopes: ProbeScope[]) {
+  const verify = memoryFeatures().has("verify");
+  return Object.fromEntries(scopes.map(({ probe, scope }) => [probe.id, { scope, review: probe.review,
+    ...(verify && probe.verification?.fresh ? { fresh: true } : {}) }]));
+}
+
+export function reviewEnvironment(cwd: string) {
+  const scopes = probeScopes(cwd);
+  return { review_scopes: Object.fromEntries(scopes.filter(({ probe }) => probe.review).map(({ probe, scope }) => [probe.id, scope])),
+    conditions: conditions(scopes) };
 }
 
 export function reviewScopes(cwd: string): Record<string, string> {
@@ -200,11 +325,16 @@ export function matchProbe(scopes: ProbeScope[], command: unknown): ProbeStart |
   }
 }
 
-export function relevantProbes(scopes: ProbeScope[], prompt: string) {
+export function relevantProbes(scopes: ProbeScope[], prompt: string, workingSet: readonly string[] = []) {
   const normalized = prompt.normalize("NFKC").toLowerCase().slice(0, 16000);
   const words = new Set(normalized.match(/[\p{L}\p{N}_-]+/gu) ?? []);
   return scopes.flatMap(({ probe, scope }) => {
-    const score = probe.terms.filter((term) => matchesTerm(term, normalized, words)).length;
+    let score = probe.terms.filter((term) => matchesTerm(term, normalized, words)).length;
+    if (memoryFeatures().has("events")) {
+      const recent = workingSet.indexOf(probe.id);
+      if (recent !== -1) score += Math.max(1, 5 - recent);
+      if (probe.goals.some((term) => matchesTerm(term, normalized, words))) score += 3;
+    }
     return score ? [{ id: probe.id, scope, score }] : [];
   }).sort((a, b) => b.score - a.score || a.id.localeCompare(b.id)).slice(0, 4);
 }

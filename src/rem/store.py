@@ -6,6 +6,8 @@ from .domain import RemError, digest, evidence_id, json_text, now, scope_json
 from .project_memory import MEMORY_SCHEMA
 from .general_memory import GENERAL_SCHEMA, index_pending_readings
 from .tasks import TASK_SCHEMA
+from .support import SUPPORT_SCHEMA
+from .vector_cache import VECTOR_SCHEMA
 
 
 SCHEMA = """
@@ -53,7 +55,7 @@ class Store:
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA secure_delete=ON")
-            self.db.executescript("BEGIN;\n" + SCHEMA + MEMORY_SCHEMA + GENERAL_SCHEMA + TASK_SCHEMA)
+            self.db.executescript("BEGIN;\n" + SCHEMA + MEMORY_SCHEMA + GENERAL_SCHEMA + TASK_SCHEMA + SUPPORT_SCHEMA + VECTOR_SCHEMA)
             index_pending_readings(self.db)
             self.db.commit()
         except BaseException:

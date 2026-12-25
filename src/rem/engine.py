@@ -9,10 +9,14 @@ from .domain import (
 )
 from .store import Store
 from .episodes import get_episode, save_episode
+from .dream import dream
+from .vector_cache import vector_cache
 from . import general_memory, memory_recall, memory_review, project_memory, tasks
 
 
 MEMORY_OPERATIONS = {
+    "dream": dream,
+    "vector_cache": vector_cache,
     "capture_memory": project_memory.capture_memory,
     "save_general_drafts": general_memory.save_drafts,
     "compare_general": memory_review.compare_general,
@@ -28,7 +32,7 @@ MEMORY_OPERATIONS = {
     "withdraw_memory": project_memory.withdraw_memory,
     "record_memory_delivery": project_memory.record_memory_delivery,
 }
-UNCACHED_READS = {"general_search_page", "recall_general"}
+UNCACHED_READS = {"general_search_page", "recall_general", "recall_memory", "vector_cache"}
 
 
 class Engine:
@@ -76,6 +80,8 @@ class Engine:
             request_digest = digest(request)
             action = payload.get("action")
             cache = operation not in UNCACHED_READS and not (operation == "task_checkpoint" and action == "read")
+            if operation == "dream" and action not in ("merge", "propose"):
+                cache = False
             previous = store.db.execute("SELECT digest,response FROM requests WHERE id=?", (request["request_id"],)).fetchone()
             if previous:
                 if previous["digest"] != request_digest:

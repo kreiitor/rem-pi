@@ -3,10 +3,11 @@ import json
 import math
 
 from .domain import MAX_FRAME, RemError, identifier, json_text, now, ref_number, require_memory_mode
-from .episodes import get_episode
-from .general_memory import RELEVANCE_POOL_LIMIT, active_version, card_record, get_version, short_text
+from .episodes import context_tags, get_episode
+from .general_memory import RELEVANCE_POOL_LIMIT, active_version, card_record, get_version, short_text, skill_supported
 from .memory_evidence import observation_tool
 from .memory_review import reviewed_probe
+from .support import environment, supported
 from .retrieval import SEMANTIC_MARGIN, SEMANTIC_THRESHOLD, candidate_routes
 
 RECALL_LIMIT = 3
@@ -16,12 +17,28 @@ SEMANTIC_PAGE_SIZE = 12
 SEMANTIC_SCAN_LIMIT = 120
 
 
+def applicability(card, current):
+    recorded = card.get("context", {})
+    if any(recorded[key] != current[key] for key in recorded.keys() & current.keys()):
+        return "conflict"
+    if recorded.keys() != current.keys():
+        return "unknown"
+    return "match" if recorded else "unscoped"
+
+
 def recall_general(store, session, payload, config):
     require_memory_mode(config)
     query = payload.get("query")
     if not isinstance(query, str) or len(query) > 6000:
         raise RemError("BAD_REQUEST")
-    cards = {card["id"]: card for card in _approved_cards(store.db)}
+    current = context_tags(payload.get("context", {}))
+    cards = {}
+    blocked = []
+    for card in _approved_cards(store.db):
+        if applicability(card, current) == "conflict":
+            blocked.append(card["id"])
+        else:
+            cards[card["id"]] = card
     scores = payload.get("semantic_scores", {})
     threshold = payload.get("threshold", SEMANTIC_THRESHOLD)
     margin = payload.get("margin", SEMANTIC_MARGIN)
@@ -41,7 +58,9 @@ def recall_general(store, session, payload, config):
 
     def summary(ref):
         card = cards[ref]
-        result = _recall_summary(card)
+        result = _recall_summary(card, current)
+        if result.get("verify_only"):
+            return {**result, **matches.get(ref, {"matched": []})}
         tool = observation_tool(store.db, card, episode_cache)
         if tool:
             result["observation_tool"] = tool
@@ -49,7 +68,8 @@ def recall_general(store, session, payload, config):
 
     response = {"cards": [summary(ref) for ref in eligible[:RECALL_LIMIT]]}
     if payload.get("diagnostics") is True:
-        response["rejected"] = (excluded + [ref for ref, match in ranked if not match["eligible"]])[:RELEVANCE_POOL_LIMIT]
+        response["conflicts"] = (blocked + excluded)[:RELEVANCE_POOL_LIMIT]
+        response["rejected"] = [ref for ref, match in ranked if not match["eligible"]][:RELEVANCE_POOL_LIMIT]
     if payload.get("include_relevance_pool") is True:
         response["relevance_pool"] = [summary(ref) for ref, _ in ranked[:RELEVANCE_POOL_LIMIT]]
     if payload.get("include_pool") is True:
@@ -72,28 +92,56 @@ def _approved_cards(db, before=None, limit=-1):
            LEFT JOIN rem_reading_reviews r ON r.version=v.id
            WHERE v.status='approved' AND (? IS NULL OR v.id<?)
            AND NOT EXISTS (SELECT 1 FROM rem_probe_reviews p WHERE p.card=c.id)
-           ORDER BY v.id {direction} LIMIT ?""", (before, before, limit),
+           ORDER BY v.id {direction}""", (before, before),
     )
+    remaining = limit
     for row in rows:
         card = card_record(row)
+        if not skill_supported(db, card):
+            continue
         if row["pending"]:
             card["statement"] = "A conflicting measurement is awaiting review. Verify the current value before use."
+            card["pending_measurement"] = True
         yield card
+        # Derived skills with stale parents must not consume a page slot or hide older valid cards.
+        remaining -= 1
+        if remaining == 0:
+            break
 
 
-def _recall_summary(card):
-    return {key: card[key] for key in ("id", "kind", "statement", "scope", "verify")}
+def _recall_summary(card, current):
+    if card.get("pending_measurement"):
+        # Keep the original verifier for local tool matching. Its free text is unsafe to send.
+        return {"id": card["id"], "kind": "uncertainty", "statement": card["statement"],
+                "scope": "Pending measurement review", "verify": "Check the new reading and its source before use."}
+    if applicability(card, current) == "unknown":
+        # Free text in verify can itself contain the old answer. Expose only a bound verifier.
+        tool = card.get("reading", {}).get("tool")
+        check = (f"Recheck with {tool} before overrides, if permitted." if tool
+                 else "Confirm the missing conditions and repeat the measurement before reusing this note.")
+        return {"id": card["id"], "kind": "uncertainty", "verify_only": True,
+                "statement": "Conditions are unconfirmed. Verify before relying on prior observations.",
+                "scope": "Compare context labels: " + ", ".join(sorted(card.get("context", {}).keys() ^ current.keys())),
+                "verify": check}
+    return {key: card[key] for key in ("id", "kind", "statement", "scope", "verify", "unknown") if key in card}
 
 
 def general_search_page(store, session, payload, config):
     require_memory_mode(config)
     cursor = payload.get("after")
     before = ref_number("gm", cursor) if cursor is not None else None
-    cards = [_recall_summary(card) for card in _approved_cards(store.db, before, SEMANTIC_PAGE_SIZE + 1)]
+    current = context_tags(payload.get("context", {}))
+    rows = list(_approved_cards(store.db, before, SEMANTIC_PAGE_SIZE + 1))
+    cards = [_recall_summary(card, current) for card in rows if applicability(card, current) != "conflict"]
     page = cards[:SEMANTIC_PAGE_SIZE]
     while len(page) > 1 and len(json_text(page)) > MAX_FRAME - 1024:
         page.pop()
-    return {"cards": page, "next": page[-1]["id"] if len(cards) > len(page) else None}
+    cursor = None
+    if len(cards) > len(page):
+        cursor = page[-1]["id"]
+    elif len(rows) > SEMANTIC_PAGE_SIZE:
+        cursor = rows[-1]["id"]
+    return {"cards": page, "next": cursor}
 
 
 def deliver_general(store, session, payload, config):
@@ -107,12 +155,18 @@ def deliver_general(store, session, payload, config):
         raise RemError("BAD_REQUEST")
     for ref in refs:
         row = active_version(db, ref)
-        probe = json.loads(row["body"]).get("probe")
+        body = json.loads(row["body"])
+        if not skill_supported(db, body):
+            raise RemError("STALE_REVISION")
+        probe = body.get("probe")
         if probe:
-            if (not isinstance(scopes, dict) or reviewed_probe(db, probe["id"], scopes.get(probe["id"])).get("id") != ref):
+            if (not isinstance(scopes, dict) or reviewed_probe(db, probe["id"], scopes.get(probe["id"])).get("id") != ref
+                    or not supported(db, ref_number("obs", body["origin"]["observation"]), environment(payload))):
                 raise RemError("PROBE_SCOPE_CHANGED")
         elif scopes is not None:
             raise RemError("BAD_REQUEST")
+        elif applicability(body, context_tags(payload.get("context", {}))) == "conflict":
+            raise RemError("DIFFERENT_CONTEXT")
         db.execute(
             """INSERT INTO rem_general_delivery(session,turn,version,after_entry) VALUES (?,?,?,?)
                ON CONFLICT(session,turn,version) DO NOTHING""", (session, turn, row["id"], after),

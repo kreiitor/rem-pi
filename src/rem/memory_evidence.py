@@ -47,6 +47,7 @@ def require_fresh_sources(episode, history, refs, kind, proposal_entry=None):
 
 def review_evidence(episode, body):
     refs = {source["entry_id"] for source in body["sources"]}
+    refs.update(body.get("failure_entries", []))
     order = {item["entry_id"]: index for index, item in enumerate(episode["entries"])}
     steps = []
     for step in episode["tool_steps"]:

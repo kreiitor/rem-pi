@@ -5,6 +5,7 @@ from .domain import RemError, digest, identifier, json_text, now, ref_number, re
 from .episodes import get_episode, save_episode
 from .memory_recall import PROBE_LIMIT, save_usage
 from .memory_review import propose_probe, reviewed_probe
+from .support import environment, record_basis, supported, support_detail
 
 MEMORY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS rem_measurements (
@@ -117,6 +118,8 @@ def _with_observation(db, source, key, kind, value):
     if current["status"] in ("withdrawn", "conflicted"):
         return None
     evidence = json.loads(current["evidence"])
+    if not any(supported(db, ref_number("obs", old), source.get("conditions", {})) for old in evidence):
+        return _revise(db, source, key, kind, "supported", value, [ref], "premises_revalidated")
     if current["value"] != json_text(value):
         return _revise(db, source, key, kind, "conflicted", None, [*evidence, ref],
                        "incompatible_observations_in_same_scope")
@@ -169,11 +172,12 @@ def _learn(db, source):
 
 def capture_memory(store, session, payload, config):
     required = {"token", "entries", "tool_steps", "measurements", "rejections"}
-    if set(payload) not in (required, required | {"turn_id", "feedback"},
+    if set(payload) - {"context", "conditions"} not in (required, required | {"turn_id", "feedback"},
                             required | {"turn_id", "feedback", "general_usage"}):
         raise RemError("BAD_REQUEST")
     db = store.db
-    episode = save_episode(db, session, {key: payload[key] for key in ("token", "entries", "tool_steps")})
+    conditions = environment(payload)
+    episode = save_episode(db, session, {key: payload[key] for key in ("token", "entries", "tool_steps", "context") if key in payload})
     episode_id = episode["id"]
     steps = {step["call_id"]: step for step in payload["tool_steps"]}
     entries = {entry["entry_id"]: entry for entry in payload["entries"]}
@@ -192,7 +196,7 @@ def capture_memory(store, session, payload, config):
     for item in measurements:
         fields = {"call_id", "call_entry_id", "result_entry_id", "probe", "scope", "variant",
                   "command", "observed", "expected"}
-        if (not isinstance(item, dict) or set(item) not in (fields, fields | {"review"})
+        if (not isinstance(item, dict) or set(item) - {"basis"} not in (fields, fields | {"review"})
                 or not isinstance(item["call_id"], str) or type(item.get("review", False)) is not bool):
             raise RemError("BAD_REQUEST")
         call = item["call_id"]
@@ -236,6 +240,12 @@ def capture_memory(store, session, payload, config):
             continue
         record = db.execute("SELECT * FROM rem_measurements WHERE id=?", (insert.lastrowid,)).fetchone()
         source = _source_record(record)
+        if "basis" in item:
+            record_basis(db, source, item["basis"], conditions)
+            if not supported(db, record["id"], conditions):
+                decisions.append({"call_id": item["call_id"], "observation": source["id"], "reason": "missing_support"})
+                continue
+            source["conditions"] = conditions
         if item.get("review"):
             review = propose_probe(store, session, source, config)
             decisions.append({"call_id": item["call_id"], "observation": source["id"], "phase": "review", **review})
@@ -346,19 +356,31 @@ def _acceptance_record(acceptance, step, steps, order, measurement, decision):
 
 def recall_memory(store, session, payload, config):
     require_memory_mode(config)
+    conditions = environment(payload)
     query = payload.get("probes")
     if not isinstance(query, list) or len(query) > PROBE_LIMIT:
         raise RemError("BAD_REQUEST")
     groups = []
     for candidate in query:
-        if (not isinstance(candidate, dict) or not {"id", "scope"} <= set(candidate) <= {"id", "scope", "decision", "review"}
+        if (not isinstance(candidate, dict) or not {"id", "scope"} <= set(candidate) <= {"id", "scope", "decision", "review", "verifier"}
+                or "verifier" in candidate and not _matches(SCOPE, candidate["verifier"])
                 or type(candidate.get("review", False)) is not bool
                 or type(candidate.get("decision", False)) is not bool
                 or not _matches(NAME, candidate["id"]) or not _matches(SCOPE, candidate["scope"])):
             raise RemError("BAD_REQUEST")
         probe, scope = candidate["id"], candidate["scope"]
+        method = {}
+        if candidate.get("verifier"):
+            prior = store.db.execute("""SELECT b.verifier FROM rem_measurements m
+                LEFT JOIN rem_bases b ON b.observation=m.id WHERE m.probe=? AND m.variant IS NULL
+                ORDER BY m.id DESC LIMIT 1""", (probe,)).fetchone()
+            if prior:
+                method = {"verifier_current": candidate["verifier"] == prior["verifier"]}
         if candidate.get("review"):
-            groups.append({"probe": probe, "scope": scope, "review": reviewed_probe(store.db, probe, scope)})
+            review = reviewed_probe(store.db, probe, scope)
+            if review.get("observation") and not supported(store.db, ref_number("obs", review["observation"]), conditions):
+                review = {"status": "missing_support"}
+            groups.append({"probe": probe, "scope": scope, "review": review, **method})
             continue
         current = store.db.execute(
             """SELECT v.* FROM rem_memory_current c JOIN rem_memory_versions v ON c.id=v.id
@@ -381,8 +403,18 @@ def recall_memory(store, session, payload, config):
                 blocked = store.db.execute(
                     "SELECT episode FROM rem_blocked_baseline WHERE probe=? AND scope=?", (probe, scope),
                 ).fetchone()
-            groups.append({"probe": probe, "scope": scope, "cards": [_version(row) for row in current],
-                           "historical": historical, "blocked": dict(blocked) if blocked else None})
+            cards, invalid = [], []
+            for row in current:
+                card = _version(row)
+                if card["status"] == "supported":
+                    card["evidence"] = [ref for ref in card["evidence"] if supported(store.db, ref_number("obs", ref), conditions)]
+                    if not card["evidence"]:
+                        invalid.append(card["id"])
+                        continue
+                cards.append(card)
+            groups.append({"probe": probe, "scope": scope, "cards": cards, **method,
+                           "historical": historical, "blocked": dict(blocked) if blocked else None,
+                           **({"unsupported": invalid} if invalid else {})})
     return {"groups": groups}
 
 
@@ -391,7 +423,7 @@ def inspect_memory(store, session, payload, config):
     if isinstance(ref, str) and ref.startswith("obs"):
         row = store.db.execute("SELECT * FROM rem_measurements WHERE id=?", (ref_number("obs", ref),)).fetchone()
         if row:
-            return _source_record(row)
+            return {**_source_record(row), **support_detail(store.db, row["id"])}
     elif isinstance(ref, str) and ref.startswith("ep"):
         episode = get_episode(store.db, {"token": payload["token"], "id": ref})
         changes = store.db.execute(
@@ -430,8 +462,14 @@ def record_memory_delivery(store, session, payload, config):
     refs = payload.get("refs")
     if not isinstance(refs, list) or not 1 <= len(refs) <= 24:
         raise RemError("BAD_REQUEST")
+    conditions = environment(payload)
     for ref in refs:
-        if not store.db.execute("SELECT 1 FROM rem_memory_versions WHERE id=?", (ref_number("mem", ref),)).fetchone():
-            raise RemError("BAD_REQUEST")
+        row = store.db.execute("""SELECT v.* FROM rem_memory_current c JOIN rem_memory_versions v ON v.id=c.id
+                                  WHERE v.id=? AND v.status<>'withdrawn'""", (ref_number("mem", ref),)).fetchone()
+        if not row:
+            raise RemError("STALE_REVISION")
+        if row["status"] == "supported" and conditions.get(row["probe"], {}).get("scope") == row["scope"]:
+            if not any(supported(store.db, ref_number("obs", item), conditions) for item in json.loads(row["evidence"])):
+                raise RemError("STALE_REVISION")
     store.audit(session, turn, "memory_context_delivered", refs=refs)
     return {"recorded": True}

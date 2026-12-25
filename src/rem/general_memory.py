@@ -3,6 +3,7 @@ import json
 
 from .domain import RemError, digest, identifier, json_text, now, ref_number, require_memory_mode
 from .episodes import get_episode
+from .support import environment, supported
 from .memory_evidence import (
     observation_tool, parse_reading, replace_reading, require_fresh_sources, review_evidence, revision_history,
 )
@@ -93,6 +94,19 @@ def active_version(db, ref):
     return row
 
 
+def skill_supported(db, body):
+    origin = body.get("origin", {})
+    if origin.get("method") != "dream_skill":
+        return True
+    for ref in origin["versions"]:
+        row = get_version(db, ref)
+        if row["head"] != row["id"] or row["status"] != "approved" or db.execute(
+            "SELECT 1 FROM rem_general_drafts WHERE replaces=? AND state='pending'", (row["id"],)
+        ).fetchone():
+            return False
+    return True
+
+
 def card_record(row):
     return {
         "id": f"gm{row['id']}", "card": f"card{row['card']}",
@@ -104,18 +118,18 @@ def card_record(row):
 
 def _review_context(db, row, episode):
     body = json.loads(row["body"])
-    fields = ("statement", "scope", "verify", "terms")
+    fields = ("statement", "scope", "verify", "terms", "context", "failure_entries", "unknown")
     previous = None
     if row["replaces"]:
         old = get_version(db, f"gm{row['replaces']}")
         old_body = json.loads(old["body"])
         old_episode = get_episode(db, {"token": None, "id": old["episode"]})
-        previous = {key: old_body[key] for key in fields}
+        previous = {key: old_body[key] for key in fields if key in old_body}
         previous.update(episode=old_episode["id"], session_id=old_episode["session_id"],
                         **review_evidence(old_episode, old_body))
     return {
         "previous": previous,
-        "changed": [key for key in fields if previous and previous[key] != body[key]],
+        "changed": [key for key in fields if previous and previous.get(key) != body.get(key)],
         **review_evidence(episode, body),
         "review": "Check the cited result against the claim, scope and verification order in the original session.",
     }
@@ -132,11 +146,11 @@ def reviewed_head(db, probe):
     ).fetchone()
 
 
-def save_drafts(store, session, payload, config, *, comparison=False, probe_source=None):
+def save_drafts(store, session, payload, config, *, comparison=False, probe_source=None, consolidation=None):
     require_memory_mode(config)
     db = store.db
     episode = get_episode(db, {"token": payload["token"], "id": payload.get("episode")})
-    if episode["session_id"] != session:
+    if episode["session_id"] != session and consolidation is None:
         raise RemError("RESUME_SOURCE_SESSION")
     roles = {entry["entry_id"]: entry["role"] for entry in episode["entries"]}
     private_results = {step["result"]["entry_id"] for step in episode["tool_steps"]
@@ -169,13 +183,15 @@ def save_drafts(store, session, payload, config, *, comparison=False, probe_sour
     previous_body = json.loads(previous["body"]) if previous is not None else None
     if previous_body and previous_body.get("probe") and not probe_source:
         raise RemError("PROBE_MEASUREMENT_REQUIRED")
+    if previous_body and not probe_source and previous_body.get("context", {}) != episode.get("context", {}):
+        raise RemError("DIFFERENT_CONTEXT")
     if previous is not None:
         if len(candidates) > 1:
             raise RemError("REVISION_TOO_MANY_CANDIDATES")
         history = revision_history(db, previous["card"])
     drafts = []
     for candidate in candidates:
-        if not isinstance(candidate, dict) or set(candidate) != {
+        if not isinstance(candidate, dict) or set(candidate) - {"failure_entries", "unknown"} != {
             "kind", "statement", "scope", "verify", "terms", "entries"
         }:
             raise RemError("INVALID_CANDIDATE")
@@ -206,6 +222,20 @@ def save_drafts(store, session, payload, config, *, comparison=False, probe_sour
             "verify": short_text(candidate["verify"], 500), "terms": terms,
             "sources": [{"entry_id": ref, "role": roles[ref]} for ref in roles if ref in refs],
         }
+        if episode.get("context") and not probe_source:
+            body["context"] = episode["context"]
+        failures = candidate.get("failure_entries", [])
+        if (not isinstance(failures, list) or len(failures) > 3 or not all(isinstance(v, str) for v in failures)
+                or len(set(failures)) != len(failures)):
+            raise RemError("INVALID_EVIDENCE_REFERENCE")
+        if failures:
+            errors = {step["result"]["entry_id"] for step in episode["tool_steps"]
+                      if step["call"] and step["result"] and step["result"]["is_error"]}
+            if not set(failures) <= errors - private_results:
+                raise RemError("INVALID_EVIDENCE_REFERENCE")
+            body["failure_entries"] = failures
+        if "unknown" in candidate:
+            body["unknown"] = short_text(candidate["unknown"], 160)
         if previous_body is not None:
             inherited = dict.fromkeys(previous_body["terms"] + previous_body.get("previous_terms", []))
             body["previous_terms"] = [term for term in inherited if term not in terms][:MAX_INHERITED_TERMS]
@@ -223,6 +253,8 @@ def save_drafts(store, session, payload, config, *, comparison=False, probe_sour
             body["probe"] = probe_binding(probe_source)
             body["origin"] = {"actor": "rem", "method": "probe_measurement", "session_id": session,
                               "observation": probe_source["id"], "result_entry_id": probe_source["result_entry_id"]}
+        if consolidation:
+            body["origin"] = consolidation
         # Identical proposals from the same episode are one candidate even if generated twice.
         identity = [episode["id"], replaces, body]
         if proposal is not None:
@@ -274,6 +306,8 @@ def review_draft(store, session, payload, config):
     body = json.loads(row["body"])
     probe = body.get("probe")
     if state == "approved":
+        if not skill_supported(db, body):
+            raise RemError("STALE_REVISION")
         old = active_version(db, f"gm{row['replaces']}") if row["replaces"] else None
         episode = get_episode(db, {"token": None, "id": row["episode"]})
         if probe:
@@ -288,6 +322,8 @@ def review_draft(store, session, payload, config):
             )).fetchone()
             if not evidence or evidence["episode"] != row["episode"] or evidence["variant"] is not None:
                 raise RemError("INVALID_EVIDENCE_REFERENCE")
+            if not supported(db, evidence["id"], environment(payload)):
+                raise RemError("PROBE_SCOPE_CHANGED")
             reading = {**dict(evidence), **json.loads(evidence["body"])}
             if (json_text(probe_binding(reading)) != json_text(probe)
                     or reading["result_entry_id"] != body["origin"]["result_entry_id"]

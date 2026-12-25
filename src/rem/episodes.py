@@ -60,17 +60,31 @@ def _validate_episode(entries, tool_steps):
         raise RemError("BAD_REQUEST")
 
 
+def context_tags(tags):
+    if not isinstance(tags, dict) or len(tags) > 8:
+        raise RemError("INVALID_CONTEXT")
+    for key, value in tags.items():
+        if (not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,30}", key)
+                or not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}", value)):
+            raise RemError("INVALID_CONTEXT")
+    return tags
+
+
 def save_episode(db, session_id, payload):
-    if set(payload) != {"token", "entries", "tool_steps"}:
+    if set(payload) - {"context"} != {"token", "entries", "tool_steps"}:
         raise RemError("BAD_REQUEST")
     entries, tool_steps = payload["entries"], payload["tool_steps"]
     _validate_episode(entries, tool_steps)
     episode = {"entries": entries, "tool_steps": tool_steps}
+    # Reopening a session under different settings must not relabel old evidence.
+    fingerprint = digest(episode)
+    tags = context_tags(payload.get("context", {}))
+    if tags:
+        episode["context"] = tags
     body = json_text(episode)
     # The response also includes the session and capture metadata.
     if len(body) > MAX_FRAME - 1024:
         raise RemError("FRAME_TOO_LARGE")
-    fingerprint = digest(episode)
     insert = db.execute(
         "INSERT INTO episodes(session_id,fingerprint,captured_at,body) VALUES (?,?,?,?) "
         "ON CONFLICT(session_id,fingerprint) DO NOTHING",

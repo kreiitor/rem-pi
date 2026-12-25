@@ -75,9 +75,19 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
   }
 
   function memoryCall(active: Runtime) {
-    return (operation: string, payload: JsonObject) => active.client.call(operation, {
-      token: active.token, ...(operation === "get_episode" || operation === "save_episode" ? {} : { turn_id: active.turnId }), ...payload,
-    }, active.sessionId);
+    return async (operation: string, payload: JsonObject) => {
+      const tagged = ["save_episode", "capture_memory", "general_search_page", "recall_general", "deliver_general"];
+      if (tagged.includes(operation) && process.env.REM_CONTEXT) {
+        try {
+          payload = { ...payload, context: JSON.parse(process.env.REM_CONTEXT) };
+        } catch {
+          throw new Error("INVALID_CONTEXT");
+        }
+      }
+      return active.client.call(operation, {
+        token: active.token, ...(operation === "get_episode" || operation === "save_episode" ? {} : { turn_id: active.turnId }), ...payload,
+      }, active.sessionId);
+    };
   }
 
   async function closeSession(stop: "shutdown" | "disabled") {
@@ -326,7 +336,8 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
         }
       }
       if (runtime !== active || active.projectMemory !== projectMemory) return withoutMemory;
-      const content = [probeHint, generalHint].filter(Boolean).join("\n\n");
+      const currentProbe = probeHint && projectMemory.stillApplies(ctx.cwd) ? probeHint : "";
+      const content = [currentProbe, generalHint].filter(Boolean).join("\n\n");
       if (content) {
         active.memoryInputBound += Buffer.byteLength(content, "utf8");
         return { messages: [...base, {
@@ -356,9 +367,11 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
   });
 
   pi.on("tool_execution_start", async (event: ToolExecutionStartEvent, ctx) => {
-    if (runtime?.projectMemory && event.toolName === "bash") {
+    if (runtime?.projectMemory) {
       try {
-        runtime.projectMemory.start(ctx.cwd, event.toolCallId, asObject(event.args).command);
+        const input = asObject(event.args);
+        runtime.projectMemory.toolStarted(event.toolCallId, event.toolName, input);
+        if (event.toolName === "bash") runtime.projectMemory.start(ctx.cwd, event.toolCallId, input.command);
       } catch {
         // Misconfigured memory must not block Pi's tools.
       }
@@ -368,6 +381,11 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
 
   pi.on("tool_execution_end", async (event: ToolExecutionEndEvent, ctx) => {
     if (!runtime || !runtime.turnId) return;
+    try {
+      runtime.projectMemory?.toolFinished(ctx.cwd, event.toolCallId, event.toolName, event.isError);
+    } catch {
+      // A malformed or temporarily incomplete file must not interrupt the host.
+    }
     if (event.toolName === "bash") {
       runtime.projectMemory?.finish(ctx.cwd, event.toolCallId, event.isError, event.result.content);
     }
@@ -486,8 +504,10 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
         if (startFailure && ["on", "enable"].includes(command)) {
           ctx.ui.notify(startFailure, "warning");
         } else if (error instanceof Error && ["status", "check", "probes", "capture", "episode", "recall", "why", "forget",
-          "sources", "distill", "rewrite", "drafts", "draft", "approve", "reject", "restore", "task"].includes(command)) {
+          "sources", "distill", "rewrite", "dream", "drafts", "draft", "approve", "reject", "restore", "task", "cache"].includes(command)) {
           const messages: Record<string, string> = {
+            INVALID_CONTEXT: "REM_CONTEXT must be a JSON object of up to eight short, non-sensitive labels.",
+            DIFFERENT_CONTEXT: "The observed contexts differ. Distill a separate card instead of replacing this one.",
             REVISION_REUSES_EPISODE: "This episode already appears in the card's version history. Use fresh evidence or explicitly restore a historical version.",
             REVISION_REQUIRES_NEW_SOURCE: "The candidate needs a new cited tool result or user observation. Copied evidence does not count.",
             RESTORE_REQUIRES_HISTORICAL_VERSION: "Choose an earlier approved version of this card to restore.",

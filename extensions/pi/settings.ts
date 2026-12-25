@@ -1,3 +1,18 @@
+const featureNames = ["incremental", "support", "events", "verify", "cache", "dream"] as const;
+type Feature = typeof featureNames[number];
+
+/** Explicit lists replace the defaults so each mechanism can be evaluated independently. */
+export function memoryFeatures(env = process.env): ReadonlySet<Feature> {
+  const raw = env.REM_FEATURES?.trim();
+  if (raw === undefined || raw === "all") return new Set(featureNames);
+  if (raw === "v1") return new Set();
+  const names = raw.split(",").map((name) => name.trim());
+  if (!names.every((name): name is Feature => featureNames.some((feature) => feature === name))) {
+    throw new Error("REM_FEATURES expects all, v1, or a list of " + featureNames.join(", ") + ".");
+  }
+  return new Set(names);
+}
+
 export function numberSetting(env: NodeJS.ProcessEnv, name: string, fallback: number,
   min: number, max: number, integer = true): number {
   const raw = env[name]?.trim();

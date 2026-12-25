@@ -25,6 +25,8 @@ def compare_general(store, session, payload, config):
     ref = f"gm{version}"
     active = active_version(db, ref)
     card = card_record(active)
+    if card.get("context", {}) != episode.get("context", {}):
+        return {}
     previous = card.get("reading")
     if not previous or previous["tool"] != reading["tool"] or previous["label_digest"] != reading["label_digest"]:
         return {}
@@ -53,6 +55,8 @@ def compare_general(store, session, payload, config):
     if not statement:
         return {}
     candidate = {key: card[key] for key in ("kind", "scope", "verify", "terms")}
+    if "unknown" in card:
+        candidate["unknown"] = card["unknown"]
     candidate.update(statement=statement, entries=[entry])
     saved = save_drafts(store, session, {
         "token": payload["token"], "episode": episode["id"], "reading": payload["reading"],
@@ -67,6 +71,8 @@ def compare_general(store, session, payload, config):
 
 def propose_probe(store, session, source, config):
     """Serialize competing readings through the same draft and approval transaction."""
+    from .support import supported
+
     db = store.db
     probe = source["probe"]
     observation = ref_number("obs", source["id"])
@@ -74,9 +80,15 @@ def propose_probe(store, session, source, config):
                   ON CONFLICT(probe) DO UPDATE SET latest=excluded.latest""", (probe, observation))
     track = reviewed_head(db, probe)
     binding = probe_binding(source)
+
+    def confirmed(card):
+        observation = ref_number("obs", card["origin"]["observation"])
+        return (json_text(card["probe"]) == json_text(binding)
+                and supported(db, observation, source.get("conditions", {})))
+
     if track["pending"]:
         draft = db.execute("SELECT body FROM rem_general_drafts WHERE id=?", (track["pending"],)).fetchone()
-        if json_text(json.loads(draft["body"])["probe"]) == json_text(binding):
+        if confirmed(json.loads(draft["body"])):
             return {"reason": "already_pending"}
         db.execute("UPDATE rem_general_drafts SET state='superseded', reviewed_at=? WHERE id=?",
                    (now(), track["pending"]))
@@ -87,7 +99,7 @@ def propose_probe(store, session, source, config):
         current = card_record(get_version(db, replaces))
         if current["status"] != "approved":
             return {"reason": "withdrawn"}
-        if json_text(current["probe"]) == json_text(binding):
+        if confirmed(current):
             return {"reason": "confirmed"}
     candidate = {
         "kind": "belief", "statement": f"{probe} baseline measured {json_text(source['observed'])}.",
