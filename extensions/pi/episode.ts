@@ -16,6 +16,27 @@ type ToolStep = {
 
 type BranchEntry = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>[number];
 
+export function reviewReading(branch: BranchEntry[], episode: { tool_steps: ToolStep[] }) {
+  const trusted = process.env.REM_REVIEW_TOOLS?.split(",").map((name) => name.trim()).filter(Boolean);
+  if (!trusted?.length) return;
+  const step = episode.tool_steps[0];
+  if (!step?.call || !step.result || step.result.is_error || !trusted.includes(step.tool_name)
+    || step.tool_name.startsWith("rem_")) return;
+  const { call, result: receipt } = step;
+  const action = branch.find((entry) => entry.id === call.entry_id);
+  const result = branch.find((entry) => entry.id === receipt.entry_id);
+  if (action?.type !== "message" || action.message.role !== "assistant"
+    || result?.type !== "message" || result.message.role !== "toolResult") return;
+  const block = action.message.content[step.call.content_index];
+  const message = result.message;
+  if (block?.type !== "toolCall" || block.id !== step.call_id || block.name !== step.tool_name
+    || Object.keys(block.arguments).length || message.toolCallId !== step.call_id
+    || message.toolName !== step.tool_name || message.isError || message.content.length !== 1) return;
+  const [output] = message.content;
+  if (output.type !== "text" || output.text.length > 200) return;
+  return { entry: result.id, text: output.text };
+}
+
 export function collectLatestEpisode(ctx: ExtensionContext) {
   const session = ctx.sessionManager;
   if (!session.getSessionFile()) {

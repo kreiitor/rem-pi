@@ -14,6 +14,7 @@ STOP_WORDS = set("""
     still than that the their them then there these this use was were what when
     where which who will with would you your check confirm inspect read rerun
     current result results tool version before after again project
+    an as at be by if in is it of on or so to up via using instead
 """.split())
 LEGACY_STOP_WORDS = {"the", "and", "for", "can", "how", "with", "this", "that", "please", "what", "when"}
 IDENTIFIER = re.compile(
@@ -28,6 +29,30 @@ OBSERVATION = re.compile(r"\b(?:default|defaults|measured?|observed?|verify|veri
 TASK_SEPARATOR = re.compile(r"[;；。？！!?\n]|\.(?=\s|$)|\s+(?:and|then|also)\s+(?=\w)|[，,]|并(?:且|同时)?(?=测量|核验|检查)", re.I)
 TECHNICAL_ACTION = re.compile(r"\b(?:measure|verify|check|test|inspect|run|build|implement|diagnose|explain|what|how)\b|测量|核验|检查|运行|构建|怎么|什么", re.I)
 IMPLICIT_SETTING = re.compile(r"\bwithout (?:any )?explicit (?:settings?|configuration|overrides?)\b|未显式(?:设置|配置)|没有显式(?:设置|配置)", re.I)
+COMPONENT_VERSION = re.compile(
+    r"(?<![\w./-])([a-z][\w.-]*)[ \t]+(?:version[ \t:]+)?v?(\d+(?:\.\d+){1,3})(?![\w-]|\.\w)", re.I
+)
+
+
+def component_versions(text):
+    versions = {}
+    for name, number in COMPONENT_VERSION.findall(text.casefold()):
+        if name not in STOP_WORDS:
+            versions.setdefault(name, set()).add(tuple(number.split(".")))
+    return versions
+
+
+def scope_conflicts(requested, scope):
+    if not requested:
+        return False
+    recorded = component_versions(scope)
+    for name in requested.keys() & recorded.keys():
+        if len(requested[name]) != 1 or len(recorded[name]) != 1:
+            continue  # Comparisons and migrations can legitimately need both versions.
+        current, prior = next(iter(requested[name])), next(iter(recorded[name]))
+        if any(left != right for left, right in zip(current, prior)):
+            return True
+    return False
 
 
 def tokens(text, stop_words):
@@ -51,12 +76,17 @@ def candidate_routes(query, cards, semantic=(), threshold=SEMANTIC_THRESHOLD, ma
         return []
     query_terms = terms(query, STOP_WORDS)
     query_ids = set(IDENTIFIER.findall(query.casefold()))
+    requested = component_versions(query)
     clauses = TASK_SEPARATOR.split(query)
     editorial_only = any(EDITORIAL.search(clause) for clause in clauses) and not any(
         TECHNICAL_ACTION.search(clause) for clause in clauses if not EDITORIAL.search(clause)
     )
+    excluded = {ref for ref, card in cards.items() if scope_conflicts(requested, card.get("scope", ""))
+                or (editorial_only and not EDITORIAL.search(card["statement"]))}
     identifiers, documents, cue_sets, statements, procedures = {}, {}, {}, {}, {}
     for ref, card in cards.items():
+        if ref in excluded:
+            continue
         cues = card["terms"] + card.get("previous_terms", [])
         cue_sets[ref] = terms(" ".join(cues), STOP_WORDS)
         statement = card["statement"]
@@ -71,7 +101,7 @@ def candidate_routes(query, cards, semantic=(), threshold=SEMANTIC_THRESHOLD, ma
             identifiers[ref] = sorted(query_ids & card_ids)
 
     lengths = {ref: counts.total() for ref, counts in documents.items()}
-    average_length = sum(lengths.values()) / len(documents) or 1
+    average_length = sum(lengths.values()) / max(len(documents), 1) or 1
     frequency = Counter(term for counts in documents.values() for term in query_terms & counts.keys())
     idf = {term: math.log1p((len(documents) - df + 0.5) / (df + 0.5)) for term, df in frequency.items()}
     bm25 = {}
@@ -81,7 +111,7 @@ def candidate_routes(query, cards, semantic=(), threshold=SEMANTIC_THRESHOLD, ma
         if hits:
             bm25[ref] = sum(idf[term] * counts[term] * (BM25_K1 + 1) / (counts[term] + denominator)
                             for term in hits)
-    dense = sorted(((ref, score) for ref, score in semantic if ref in cards), key=lambda item: -item[1])
+    dense = sorted(((ref, score) for ref, score in semantic if ref in documents), key=lambda item: -item[1])
     ordered = {
         "identifier": sorted(identifiers, key=lambda ref: -len(identifiers[ref]))[:ROUTE_LIMIT],
         "bm25": sorted(bm25, key=bm25.__getitem__, reverse=True)[:ROUTE_LIMIT],
@@ -112,16 +142,23 @@ def candidate_routes(query, cards, semantic=(), threshold=SEMANTIC_THRESHOLD, ma
         short_lookup = len(query_terms) <= 2 and any(frequency[term] <= 2 for term in cue_hits)
         procedural = bool(cue_hits and OBSERVATION.search(query) and (query_terms & procedures[ref]) - cue_hits)
         text_relevant = bool(ref in identifiers or lookup or short_lookup or procedural or len(cue_hits | claim_hits) >= 2)
-        editorial_mismatch = editorial_only and not EDITORIAL.search(cards[ref]["statement"])
+        # Long reports accumulate incidental matches across unrelated sentences.
+        # Require a concrete cue phrase or broad cue coverage for lexical fallback.
+        if text_relevant and len(query_terms) >= 8 and ref not in identifiers and cue_sets[ref]:
+            cues = cards[ref]["terms"] + cards[ref].get("previous_terms", [])
+            phrase = any(len(terms(cue, STOP_WORDS)) >= 2 and re.search(
+                rf"(?<![a-z0-9_]){re.escape(cue.casefold())}(?![a-z0-9_])", query.casefold()
+            ) for cue in cues)
+            coverage = len(cue_hits) / len(cue_sets[ref])
+            default_lookup = bool(cue_hits - {"default", "默认"}) and bool(claim_hits & {"default", "默认"})
+            text_relevant = phrase or default_lookup or (coverage >= 0.5 and bool(claim_hits))
         output.append((ref, {
             "matched": sorted(matched),
             "routes": [name for name, route in routes.items() if ref in route],
             "route_ranks": {name: route[ref] for name, route in routes.items() if ref in route},
-            "eligible": (text_relevant or ref in confident) and not editorial_mismatch,
-            "excluded": editorial_mismatch,
+            "eligible": text_relevant or ref in confident,
+            "excluded": False,
         }))
-    if editorial_only:
-        # The custom ranker can also receive recent notes outside the ranked routes.
-        output.extend((ref, {"eligible": False, "excluded": True}) for ref, card in cards.items()
-                      if ref not in ranks and not EDITORIAL.search(card["statement"]))
+    # The custom ranker can also receive recent notes outside the ranked routes.
+    output.extend((ref, {"eligible": False, "excluded": True}) for ref in cards if ref in excluded)
     return output

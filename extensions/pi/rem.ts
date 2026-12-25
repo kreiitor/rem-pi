@@ -9,7 +9,7 @@ import {
 import { configuredMemoryModel, memoryEndpoint, type MemoryModel } from "./memory-model.ts";
 import { checkNpmResolution, readNpmProject } from "./npm-project.ts";
 import { ProjectMemoryTurn, recallProjectMemory } from "./project-memory.ts";
-import { probeScopes } from "./probes.ts";
+import { probeScopes, reviewScopes } from "./probes.ts";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -198,7 +198,7 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
           kind: Type.Union([Type.Literal("belief"), Type.Literal("skill"), Type.Literal("intention"), Type.Literal("uncertainty")]),
           statement: Type.String({ minLength: 1, maxLength: 280 }),
           scope: Type.String({ minLength: 1, maxLength: 160 }),
-          verify: Type.String({ minLength: 1, maxLength: 200 }),
+          verify: Type.String({ minLength: 1, maxLength: 500 }),
           terms: Type.Array(Type.String({ minLength: 1, maxLength: 40 }), { minItems: 1, maxItems: 6 }),
           entries: Type.Array(Type.String({ minLength: 1, maxLength: 80 }), { minItems: 1, maxItems: 6 }),
         }, { additionalProperties: false })),
@@ -299,13 +299,13 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
     const projectMemory = active.projectMemory;
     if (projectMemory) {
       const call = memoryCall(active);
-      const probeHint = await projectMemory.recall(ctx.cwd, call).catch(() => "");
+      const branch = ctx.sessionManager.getBranch();
+      const start = branch.findLastIndex((entry) => entry.type === "message" && entry.message.role === "user");
+      const anchor = branch[start]?.id;
+      const probeHint = await projectMemory.recall(ctx.cwd, call, anchor).catch(() => "");
       const general = active.general;
       let generalHint = "";
       if (general) {
-        const branch = ctx.sessionManager.getBranch();
-        const start = branch.findLastIndex((entry) => entry.type === "message" && entry.message.role === "user");
-        const anchor = branch[start]?.id;
         if (anchor && !general.anchor) {
           general.anchor = anchor;
           const hint = await retrieveGeneral(general.prompt, call).catch(() => undefined);
@@ -394,6 +394,9 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
         await active.projectMemory.settle(ctx, (operation, payload) => active.client.call(operation, {
           token: active.token, ...payload,
         }, active.sessionId), active.turnId);
+        for (const draft of active.projectMemory.reviewDrafts) {
+          ctx.ui.notify(`REM recorded a measurement for review. Inspect /rem draft ${draft} before publishing.`);
+        }
         if (active.projectMemory.proposalErrors.length) {
           ctx.ui.notify("REM rejected a queued proposal: " + active.projectMemory.proposalErrors.join(", "), "warning");
         }
@@ -454,8 +457,20 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
           const relevanceStatus = options.recallRanker ? "The custom ranker selects cards."
             : relevance ? "The memory model selects cards when embeddings are available, with local fallback."
               : "Local relevance rules select cards.";
-          ctx.ui.notify([runtime?.enabled ? "REM is on." : "REM is off. Use /rem on.", episodeStatus,
-            recallStatus, relevanceStatus, modelStatus, semanticError, startFailure].filter(Boolean).join("\n"));
+          let probeStatus: string;
+          try {
+            const probes = probeScopes(ctx.cwd);
+            probeStatus = probes.length
+              ? `Project probes: ${probes.length} available, ${probes.filter(({ probe }) => probe.review).length} require approval. Use /rem probes.`
+              : "No active project probes. Configure .rem-probes.json for local measurements without a memory model.";
+          } catch {
+            probeStatus = "Invalid .rem-probes.json or unreadable scope files. Check /rem probes.";
+          }
+          ctx.ui.notify([runtime?.enabled ? "REM is on." : "REM is off. Use /rem on.", episodeStatus, probeStatus,
+            recallStatus, relevanceStatus, modelStatus, process.env.REM_REVIEW_TOOLS?.trim()
+              ? "Local reading comparisons enabled for configured tools. Publication requires approval."
+              : "Local reading comparisons off. Configure REM_REVIEW_TOOLS for trusted read-only tools.",
+            semanticError, startFailure].filter(Boolean).join("\n"));
           return;
         }
         if (command === "off" || command === "disable") {
@@ -484,6 +499,27 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
         }
         if (!runtime || !runtime.enabled) {
           ctx.ui.notify("REM is off. Use /rem on to enable memory for this session.");
+          return;
+        }
+        if (command === "probes" && !value) {
+          const scopes = probeScopes(ctx.cwd);
+          if (!scopes.length) {
+            ctx.ui.notify("No active probes. Check .rem-probes.json and its scopeFiles in this project.");
+            return;
+          }
+          const call = memoryCall(runtime);
+          const results = [];
+          for (const { probe, scope } of scopes) {
+            const detail = { id: probe.id, terms: probe.terms, scope: scope.slice(0, 12), baseline: probe.baseline };
+            if (!probe.review) {
+              results.push({ ...detail, mode: "automatic" });
+              continue;
+            }
+            const result = await call("recall_memory", { probes: [{ id: probe.id, scope, review: true }] });
+            const [group] = result.groups as JsonObject[];
+            results.push({ ...detail, mode: "review", review: group.review });
+          }
+          ctx.ui.notify(JSON.stringify(results, null, 2));
           return;
         }
         if (command === "task") {
@@ -545,8 +581,9 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
         if (["draft", "approve", "reject"].includes(command) && /^draft[1-9]\d*$/.test(value ?? "")) {
           const result = await memoryCall(runtime)("review_general_draft", {
             id: value, decision: command === "draft" ? "inspect" : command,
+            ...(command === "approve" ? { review_scopes: reviewScopes(ctx.cwd) } : {}),
           });
-          const budget = command === "draft" ? previewRecallCard({
+          const budget = command === "draft" && !result.probe ? previewRecallCard({
             id: String(result.published ?? "gm9999999999999999999"), kind: String(result.kind),
             statement: String(result.statement), scope: String(result.scope), verify: String(result.verify),
           }) : undefined;
@@ -616,17 +653,19 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
           ctx.ui.notify(JSON.stringify(receipt));
           return;
         }
-        ctx.ui.notify("Usage: /rem setup | /rem on | /rem off | /rem capture | /rem episode <id> | /rem recall <task> | /rem why <id> | /rem forget <id> | /rem sources epN | /rem distill [epN] | /rem drafts | /rem draft draftN | /rem approve draftN | /rem reject draftN | /rem rewrite gmN [epN] | /rem restore <historical gmN> <current gmN> | /rem status | /rem check");
+        ctx.ui.notify("Usage: /rem setup | /rem on | /rem off | /rem probes | /rem capture | /rem episode <id> | /rem recall <task> | /rem why <id> | /rem forget <id> | /rem sources epN | /rem distill [epN] | /rem drafts | /rem draft draftN | /rem approve draftN | /rem reject draftN | /rem rewrite gmN [epN] | /rem restore <historical gmN> <current gmN> | /rem status | /rem check");
       } catch (error) {
         if (startFailure && ["on", "enable"].includes(command)) {
           ctx.ui.notify(startFailure, "warning");
-        } else if (error instanceof Error && ["status", "check", "capture", "episode", "recall", "why", "forget",
+        } else if (error instanceof Error && ["status", "check", "probes", "capture", "episode", "recall", "why", "forget",
           "sources", "distill", "rewrite", "drafts", "draft", "approve", "reject", "restore", "task"].includes(command)) {
           const messages: Record<string, string> = {
             REVISION_REUSES_EPISODE: "This episode already appears in the card's version history. Use fresh evidence or explicitly restore a historical version.",
             REVISION_REQUIRES_NEW_SOURCE: "The candidate needs a new cited tool result or user observation. Copied evidence does not count.",
             RESTORE_REQUIRES_HISTORICAL_VERSION: "Choose an earlier approved version of this card to restore.",
             STALE_REVISION: "Check the card's current version with /rem why before changing it.",
+            PROBE_SCOPE_CHANGED: "The probe or its files changed. Measure again before approving this baseline.",
+            PROBE_MEASUREMENT_REQUIRED: "For a reviewed project probe, run its baseline again instead of rewriting the measurement.",
           };
           ctx.ui.notify("REM: " + (messages[error.message] ?? error.message), "warning");
         } else {

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .domain import RemError, digest, evidence_id, json_text, now, scope_json
 from .project_memory import MEMORY_SCHEMA
-from .general_memory import GENERAL_SCHEMA
+from .general_memory import GENERAL_SCHEMA, index_pending_readings
 from .tasks import TASK_SCHEMA
 
 
@@ -49,14 +49,16 @@ class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, isolation_level=None, timeout=0.2)
+        self.db.row_factory = sqlite3.Row
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA secure_delete=ON")
-            self.db.executescript("BEGIN;\n" + SCHEMA + MEMORY_SCHEMA + GENERAL_SCHEMA + TASK_SCHEMA + "\nCOMMIT;")
+            self.db.executescript("BEGIN;\n" + SCHEMA + MEMORY_SCHEMA + GENERAL_SCHEMA + TASK_SCHEMA)
+            index_pending_readings(self.db)
+            self.db.commit()
         except BaseException:
             self.db.close()
             raise
-        self.db.row_factory = sqlite3.Row
 
     def audit(self, session, turn, event, **detail):
         self.db.execute(

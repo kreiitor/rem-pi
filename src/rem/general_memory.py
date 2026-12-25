@@ -36,6 +36,15 @@ CREATE TABLE IF NOT EXISTS rem_general_usage (
     PRIMARY KEY(card, sequence), UNIQUE(version, episode)
 );
 CREATE INDEX IF NOT EXISTS rem_general_usage_version ON rem_general_usage(version, sequence);
+CREATE INDEX IF NOT EXISTS rem_general_usage_episode ON rem_general_usage(episode);
+CREATE INDEX IF NOT EXISTS rem_general_draft_replacements ON rem_general_drafts(replaces, state);
+CREATE TABLE IF NOT EXISTS rem_reading_reviews (
+    version INTEGER PRIMARY KEY, sequence INTEGER NOT NULL, pending INTEGER UNIQUE
+);
+CREATE TABLE IF NOT EXISTS rem_probe_reviews (
+    probe TEXT PRIMARY KEY, card INTEGER UNIQUE, pending INTEGER UNIQUE,
+    latest INTEGER NOT NULL REFERENCES rem_measurements(id)
+);
 """
 
 KINDS = {"belief", "skill", "intention", "uncertainty"}
@@ -45,6 +54,20 @@ RELEVANCE_POOL_LIMIT = 12
 RANKER_POOL_LIMIT = 16
 SEMANTIC_PAGE_SIZE = 12
 SEMANTIC_SCAN_LIMIT = 120
+
+
+def index_pending_readings(db):
+    # Some prior builds wrote comparison drafts before tracking the review sequence.
+    pending = db.execute("""SELECT d.id,d.body,d.replaces,u.sequence FROM rem_general_drafts d
+                            JOIN rem_general_usage u ON u.episode=d.episode AND u.version=d.replaces
+                            JOIN rem_general_cards c ON c.head=d.replaces
+                            LEFT JOIN rem_reading_reviews r ON r.version=d.replaces
+                            WHERE d.state='pending' AND d.model='rem-local' AND r.version IS NULL
+                            ORDER BY u.sequence DESC""")
+    for draft in pending.fetchall():
+        if json.loads(draft["body"]).get("origin", {}).get("method") == "reading_change":
+            db.execute("INSERT OR IGNORE INTO rem_reading_reviews(version,sequence,pending) VALUES (?,?,?)",
+                       (draft["replaces"], draft["sequence"], draft["id"]))
 
 
 def _short_text(value, limit):
@@ -170,7 +193,181 @@ def _review_context(db, row, episode):
     }
 
 
-def save_drafts(store, session, payload, config):
+def _reading(episode, reading):
+    # Pi checks the configured tool, empty arguments and single text block.
+    # Only compare a single isolated measurement before any other action.
+    if not isinstance(reading, dict) or not isinstance(reading.get("text"), str):
+        return None
+    steps = episode["tool_steps"]
+    if not steps:
+        return None
+    first = steps[0]
+    result = first["result"]
+    if (not first["call"] or not result or result["is_error"] or result["entry_id"] != reading.get("entry")
+            or first["tool_name"].startswith("rem_")):
+        return None
+    order = {item["entry_id"]: i for i, item in enumerate(episode["entries"])}
+    for other in steps[1:]:
+        if (other["tool_name"] == first["tool_name"] or not other["call"]
+                or order[other["call"]["entry_id"]] <= order[result["entry_id"]]):
+            return None
+    # Keep a fingerprint of the exact label and separator, never the full output.
+    match = re.fullmatch(r"([\w][\w ./():-]{0,140}?[=:：] *)([\w][\w-]{0,31}(?:\.\d+){0,3})", reading["text"])
+    if not match:
+        return None
+    label, value = match.groups()
+    if value.casefold() in {"unknown", "unavailable", "undefined", "null", "error", "failed", "nan"}:
+        return None
+    return {"tool": first["tool_name"], "label_digest": digest(label), "value": value}
+
+
+def _replace_reading(card, old, new):
+    # A trailing literal is editable only when it has a single unambiguous location.
+    statement = card["statement"]
+    literal = re.compile(rf"(?<![a-zA-Z0-9_.-]){re.escape(old)}(?![a-zA-Z0-9_-]|\.\w)")
+    occurrences = list(literal.finditer(statement))
+    if len(occurrences) != 1 or statement[occurrences[0].end():] not in ("", ".", "。"):
+        return None
+    if any(literal.search(field) for field in (card["scope"], card["verify"], *card["terms"])):
+        return None
+    prefix = statement[:occurrences[0].start()]
+    if not re.search(r"(?:[=:：]|\b(?:is|was|measured|observed|returns|selected)|为|是) *$", prefix, re.I):
+        return None
+    replacement = literal.sub(new, statement)
+    return replacement if len(replacement) <= 280 else None
+
+
+def compare_general(store, session, payload, config):
+    _isolate(config)
+    db = store.db
+    episode = get_episode(db, {"token": payload["token"], "id": payload.get("episode")})
+    if episode["session_id"] != session:
+        raise RemError("RESUME_SOURCE_SESSION")
+    reading = _reading(episode, payload.get("reading"))
+    if not reading:
+        return {}
+    entry = payload["reading"]["entry"]
+    usages = db.execute("SELECT version,sequence,body FROM rem_general_usage WHERE episode=?", (episode["id"],))
+    matches = [row for row in usages if json.loads(row["body"]).get("withheld_after_entry") == entry]
+    if len(matches) != 1:
+        return {}
+    version, sequence = matches[0]["version"], matches[0]["sequence"]
+    ref = f"gm{version}"
+    active = _active_version(db, ref)
+    card = _card(active)
+    previous = card.get("reading")
+    if not previous or previous["tool"] != reading["tool"] or previous["label_digest"] != reading["label_digest"]:
+        return {}
+    # Replaying an earlier tool result must never invalidate a newer review.
+    _fresh_sources(episode, _revision_history(db, active["card"]), {entry}, card["kind"])
+    updated = db.execute("""INSERT INTO rem_reading_reviews(version,sequence) VALUES (?,?)
+                            ON CONFLICT(version) DO UPDATE SET sequence=excluded.sequence
+                            WHERE excluded.sequence>rem_reading_reviews.sequence""", (version, sequence))
+    if not updated.rowcount:
+        return {}
+    pending = db.execute("""SELECT d.id,d.body FROM rem_reading_reviews r
+                            JOIN rem_general_drafts d ON d.id=r.pending WHERE r.version=?""", (version,)).fetchone()
+    if pending:
+        if json.loads(pending["body"])["reading"] == reading:
+            return {}
+        db.execute("UPDATE rem_general_drafts SET state='superseded', reviewed_at=? WHERE id=?", (now(), pending["id"]))
+        db.execute("UPDATE rem_reading_reviews SET pending=NULL WHERE version=?", (version,))
+        store.audit(session, None, "reading_superseded", draft=pending["id"], episode=episode["id"])
+    if previous["value"] == reading["value"]:
+        return {}
+    # Leave proposed or manually authored changes under the user's control.
+    if db.execute("SELECT 1 FROM rem_general_drafts WHERE replaces=? AND (state='pending' OR episode=?)",
+                  (version, episode["id"])).fetchone():
+        return {}
+    statement = _replace_reading(card, previous["value"], reading["value"])
+    if not statement:
+        return {}
+    candidate = {key: card[key] for key in ("kind", "scope", "verify", "terms")}
+    candidate.update(statement=statement, entries=[entry])
+    saved = save_drafts(store, session, {
+        "token": payload["token"], "episode": episode["id"], "reading": payload["reading"],
+        "replaces": ref, "model": "rem-local", "candidates": [candidate],
+    }, config, comparison=True)
+    if not saved["drafts"]:
+        return {}
+    draft = saved["drafts"][0]["id"]
+    db.execute("UPDATE rem_reading_reviews SET pending=? WHERE version=?", (_number("draft", draft), version))
+    return {"draft": draft}
+
+
+def _probe_binding(source):
+    return {"id": source["probe"], "scope": source["scope"], "value": source["observed"]}
+
+
+def _reviewed_head(db, probe):
+    return db.execute(
+        """SELECT c.head, r.pending, r.latest FROM rem_probe_reviews r
+           LEFT JOIN rem_general_cards c ON c.id=r.card WHERE r.probe=?""", (probe,)
+    ).fetchone()
+
+
+def propose_probe(store, session, source, config):
+    """Serialize competing readings through the same draft and approval transaction."""
+    db = store.db
+    probe = source["probe"]
+    observation = _number("obs", source["id"])
+    db.execute("""INSERT INTO rem_probe_reviews(probe,latest) VALUES (?,?)
+                  ON CONFLICT(probe) DO UPDATE SET latest=excluded.latest""", (probe, observation))
+    track = _reviewed_head(db, probe)
+    binding = _probe_binding(source)
+    if track["pending"]:
+        draft = db.execute("SELECT body FROM rem_general_drafts WHERE id=?", (track["pending"],)).fetchone()
+        if json_text(json.loads(draft["body"])["probe"]) == json_text(binding):
+            return {"reason": "already_pending"}
+        db.execute("UPDATE rem_general_drafts SET state='superseded', reviewed_at=? WHERE id=?",
+                   (now(), track["pending"]))
+        db.execute("UPDATE rem_probe_reviews SET pending=NULL WHERE probe=?", (probe,))
+    replaces = None
+    if track["head"]:
+        replaces = f"gm{track['head']}"
+        current = _card(_version(db, replaces))
+        if current["status"] != "approved":
+            return {"reason": "withdrawn"}
+        if json_text(current["probe"]) == json_text(binding):
+            return {"reason": "confirmed"}
+    candidate = {
+        "kind": "belief", "statement": f"{probe} baseline measured {json_text(source['observed'])}.",
+        "scope": f"Project files and probe configuration {source['scope'][:12]} before overrides",
+        "verify": f"Check the project and run {source['command']} before any override.",
+        "terms": ["baseline"], "entries": [source["result_entry_id"]],
+    }
+    saved = save_drafts(store, session, {
+        "token": None, "episode": source["episode"], "model": "rem-local", "replaces": replaces,
+        "candidates": [candidate],
+    }, config, probe_source=source)
+    draft = saved["drafts"][0]["id"]
+    db.execute("UPDATE rem_probe_reviews SET pending=? WHERE probe=?", (_number("draft", draft), probe))
+    return {"reason": "review_required", "draft": draft}
+
+
+def reviewed_probe(db, probe, scope):
+    track = _reviewed_head(db, probe)
+    if track and track["pending"]:
+        pending = db.execute("SELECT body FROM rem_general_drafts WHERE id=?", (track["pending"],)).fetchone()
+        status = "pending" if json.loads(pending["body"])["probe"]["scope"] == scope else "scope_changed"
+        return {"status": status, "draft": f"draft{track['pending']}"}
+    if not track or not track["head"]:
+        return {"status": "unmeasured"}
+    current = _card(_version(db, f"gm{track['head']}"))
+    if current["status"] != "approved":
+        return {"status": "withdrawn"}
+    if current["probe"]["scope"] != scope:
+        return {"status": "scope_changed"}
+    # A reading under another checkout cannot resolve a conflict in this one.
+    latest = db.execute("""SELECT body FROM rem_measurements WHERE probe=? AND scope=? AND variant IS NULL
+                           AND id<=? ORDER BY id DESC LIMIT 1""", (probe, scope, track["latest"])).fetchone()
+    if not latest or json_text(json.loads(latest["body"])["observed"]) != json_text(current["probe"]["value"]):
+        return {"status": "conflict"}
+    return {"status": "approved", "id": current["id"], "value": current["probe"]["value"],
+            "observation": current["origin"]["observation"]}
+
+
+def save_drafts(store, session, payload, config, *, comparison=False, probe_source=None):
     _isolate(config)
     db = store.db
     episode = get_episode(db, {"token": payload["token"], "id": payload.get("episode")})
@@ -205,6 +402,8 @@ def save_drafts(store, session, payload, config):
     replaces = payload.get("replaces")
     previous = None if replaces is None else _active_version(db, replaces)
     previous_body = json.loads(previous["body"]) if previous is not None else None
+    if previous_body and previous_body.get("probe") and not probe_source:
+        raise RemError("PROBE_MEASUREMENT_REQUIRED")
     if previous is not None:
         if len(candidates) > 1:
             raise RemError("REVISION_TOO_MANY_CANDIDATES")
@@ -239,12 +438,26 @@ def save_drafts(store, session, payload, config):
         body = {
             "kind": kind, "statement": _short_text(candidate["statement"], 280),
             "scope": _short_text(candidate["scope"], 160),
-            "verify": _short_text(candidate["verify"], 200), "terms": terms,
+            "verify": _short_text(candidate["verify"], 500), "terms": terms,
             "sources": [{"entry_id": ref, "role": roles[ref]} for ref in roles if ref in refs],
         }
         if previous_body is not None:
             inherited = dict.fromkeys(previous_body["terms"] + previous_body.get("previous_terms", []))
             body["previous_terms"] = [term for term in inherited if term not in terms][:MAX_INHERITED_TERMS]
+        reading = _reading(episode, payload.get("reading"))
+        if (reading and kind == "belief" and payload["reading"]["entry"] in refs
+                and _observation_tool(db, {**body, "episode": episode["id"]}, {episode["id"]: episode}) == reading["tool"]
+                and _replace_reading(body, reading["value"], reading["value"])):
+            body["reading"] = reading
+        if comparison:
+            if "reading" not in body:
+                return {"episode": episode["id"], "drafts": []}
+            body["origin"] = {"actor": "rem", "method": "reading_change", "session_id": session,
+                              "result_entry_id": payload["reading"]["entry"]}
+        if probe_source:
+            body["probe"] = _probe_binding(probe_source)
+            body["origin"] = {"actor": "rem", "method": "probe_measurement", "session_id": session,
+                              "observation": probe_source["id"], "result_entry_id": probe_source["result_entry_id"]}
         # Identical proposals from the same episode are one candidate even if generated twice.
         identity = [episode["id"], replaces, body]
         if proposal is not None:
@@ -291,18 +504,42 @@ def review_draft(store, session, payload, config):
     if row["state"] == state:
         return {"id": draft, "state": state, "published": f"gm{row['published']}" if row["published"] else None}
     if row["state"] != "pending":
-        raise RemError("ALREADY_REVIEWED")
+        raise RemError("STALE_REVISION" if row["state"] == "superseded" else "ALREADY_REVIEWED")
     published = None
+    body = json.loads(row["body"])
+    probe = body.get("probe")
     if state == "approved":
         old = _active_version(db, f"gm{row['replaces']}") if row["replaces"] else None
         episode = get_episode(db, {"token": None, "id": row["episode"]})
-        body = json.loads(row["body"])
+        if probe:
+            track = _reviewed_head(db, probe["id"])
+            if not track or track["pending"] != row["id"] or track["head"] != row["replaces"]:
+                raise RemError("STALE_REVISION")
+            scopes = payload.get("review_scopes")
+            if not isinstance(scopes, dict) or scopes.get(probe["id"]) != probe["scope"]:
+                raise RemError("PROBE_SCOPE_CHANGED")
+            evidence = db.execute("SELECT * FROM rem_measurements WHERE id=?", (
+                _number("obs", body["origin"]["observation"]),
+            )).fetchone()
+            if not evidence or evidence["episode"] != row["episode"] or evidence["variant"] is not None:
+                raise RemError("INVALID_EVIDENCE_REFERENCE")
+            reading = {**dict(evidence), **json.loads(evidence["body"])}
+            if (json_text(_probe_binding(reading)) != json_text(probe)
+                    or reading["result_entry_id"] != body["origin"]["result_entry_id"]
+                    or body["sources"] != [{"role": "toolResult", "entry_id": reading["result_entry_id"]}]):
+                raise RemError("INVALID_EVIDENCE_REFERENCE")
         refs = {item["entry_id"] for item in body["sources"]}
         history = _revision_history(db, old["card"]) if old else (set(), set())
         _fresh_sources(episode, history, refs, body["kind"], body.get("origin", {}).get("call_entry_id"))
         card = old["card"] if old else db.execute("INSERT INTO rem_general_cards DEFAULT VALUES").lastrowid
         revision = old["revision"] + 1 if old else 1
         published = _publish(db, card, revision, row["id"], row["replaces"], "approved")
+        if probe:
+            db.execute("UPDATE rem_probe_reviews SET card=? WHERE probe=?", (card, probe["id"]))
+    if probe:
+        db.execute("UPDATE rem_probe_reviews SET pending=NULL WHERE pending=?", (row["id"],))
+    if body.get("origin", {}).get("method") == "reading_change":
+        db.execute("UPDATE rem_reading_reviews SET pending=NULL WHERE pending=?", (row["id"],))
     db.execute("UPDATE rem_general_drafts SET state=?,published=?,reviewed_at=? WHERE id=?",
                (state, published, now(), row["id"]))
     store.audit(session, None, "general_draft_review", draft=draft, decision=decision, published=published)
@@ -315,6 +552,11 @@ def _publish(db, card, revision, draft, previous, status):
            VALUES (?,?,?,?,?,?)""", (card, revision, draft, previous, status, now()),
     ).lastrowid
     db.execute("UPDATE rem_general_cards SET head=? WHERE id=?", (new_id, card))
+    if previous:
+        db.execute("""UPDATE rem_general_drafts SET state='superseded', reviewed_at=?
+                      WHERE replaces=? AND state='pending' AND id<>?""", (now(), previous, draft))
+        db.execute("UPDATE rem_probe_reviews SET pending=NULL WHERE card=?", (card,))
+        db.execute("DELETE FROM rem_reading_reviews WHERE version=?", (previous,))
     return new_id
 
 
@@ -364,7 +606,7 @@ def recall_general(store, session, payload, config):
     query = payload.get("query")
     if not isinstance(query, str) or len(query) > 6000:
         raise RemError("BAD_REQUEST")
-    cards = {card["id"]: card for card in map(_card, _approved_cards(store.db))}
+    cards = {card["id"]: card for card in _approved_cards(store.db)}
     scores = payload.get("semantic_scores", {})
     threshold = payload.get("threshold", SEMANTIC_THRESHOLD)
     margin = payload.get("margin", SEMANTIC_MARGIN)
@@ -405,13 +647,23 @@ def recall_general(store, session, payload, config):
     return response
 
 
-def _approved_cards(db):
-    return db.execute(
-        """SELECT v.*, d.episode, d.body FROM rem_general_cards c
+def _approved_cards(db, before=None, limit=-1):
+    # Keep the original ranking tie-break order, while paging newest-first for embeddings.
+    direction = "ASC" if limit == -1 else "DESC"
+    rows = db.execute(
+        f"""SELECT v.*, d.episode, d.body, r.pending FROM rem_general_cards c
            JOIN rem_general_versions v ON v.id=c.head
-           JOIN rem_general_drafts d ON d.id=v.draft WHERE v.status='approved'
-           ORDER BY v.id""",
+           JOIN rem_general_drafts d ON d.id=v.draft
+           LEFT JOIN rem_reading_reviews r ON r.version=v.id
+           WHERE v.status='approved' AND (? IS NULL OR v.id<?)
+           AND NOT EXISTS (SELECT 1 FROM rem_probe_reviews p WHERE p.card=c.id)
+           ORDER BY v.id {direction} LIMIT ?""", (before, before, limit),
     )
+    for row in rows:
+        card = _card(row)
+        if row["pending"]:
+            card["statement"] = "A conflicting measurement is awaiting review. Verify the current value before use."
+        yield card
 
 
 def _recall_summary(card):
@@ -421,14 +673,8 @@ def _recall_summary(card):
 def general_search_page(store, session, payload, config):
     _isolate(config)
     cursor = payload.get("after")
-    before = _number("gm", cursor) if cursor is not None else 10**18
-    rows = store.db.execute(
-        """SELECT v.*, d.episode, d.body FROM rem_general_versions v
-           JOIN rem_general_cards c ON c.head=v.id
-           JOIN rem_general_drafts d ON d.id=v.draft WHERE v.status='approved' AND v.id<?
-           ORDER BY v.id DESC LIMIT ?""", (before, SEMANTIC_PAGE_SIZE + 1),
-    )
-    cards = [_recall_summary(_card(row)) for row in rows]
+    before = _number("gm", cursor) if cursor is not None else None
+    cards = [_recall_summary(card) for card in _approved_cards(store.db, before, SEMANTIC_PAGE_SIZE + 1)]
     page = cards[:SEMANTIC_PAGE_SIZE]
     while len(page) > 1 and len(json_text(page)) > MAX_FRAME - 1024:
         page.pop()
@@ -441,10 +687,17 @@ def deliver_general(store, session, payload, config):
     turn = identifier(payload.get("turn_id"))
     after = identifier(payload.get("after_entry"))
     refs = payload.get("refs")
-    if not isinstance(refs, list) or not 1 <= len(refs) <= 3:
+    scopes = payload.get("review_scopes")
+    if not isinstance(refs, list) or not 1 <= len(refs) <= (4 if scopes else 3):
         raise RemError("BAD_REQUEST")
     for ref in refs:
         row = _active_version(db, ref)
+        probe = json.loads(row["body"]).get("probe")
+        if probe:
+            if (not isinstance(scopes, dict) or reviewed_probe(db, probe["id"], scopes.get(probe["id"])).get("id") != ref):
+                raise RemError("PROBE_SCOPE_CHANGED")
+        elif scopes is not None:
+            raise RemError("BAD_REQUEST")
         db.execute(
             """INSERT INTO rem_general_delivery(session,turn,version,after_entry) VALUES (?,?,?,?)
                ON CONFLICT(session,turn,version) DO NOTHING""", (session, turn, row["id"], after),
@@ -456,7 +709,8 @@ def save_usage(store, session, episode_id, payload, config):
     _isolate(config)
     usage = payload["general_usage"]
     turn = identifier(payload.get("turn_id"))
-    if not isinstance(usage, list) or len(usage) > 3:
+    # At most three general notes plus four project probes per turn.
+    if not isinstance(usage, list) or len(usage) > 7:
         raise RemError("BAD_REQUEST")
     if not usage:
         return

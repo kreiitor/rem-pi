@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { collectEpisode } from "./episode.ts";
+import { collectEpisode, reviewReading } from "./episode.ts";
 import { collectGeneralUsage, type GeneralDelivery } from "./general-memory.ts";
 import {
   artifactFingerprint,
@@ -9,6 +9,7 @@ import {
   probeScopes,
   readProbeValue,
   relevantProbes,
+  reviewScopes,
   type ProbeScope,
   type ProbeStart,
 } from "./probes.ts";
@@ -60,6 +61,7 @@ export class ProjectMemoryTurn {
   private generalDeliveries: GeneralDelivery[] = [];
   private proposals = new Map<string, { candidate: MemoryProposal; replaces?: string }>();
   readonly proposalErrors: string[] = [];
+  readonly reviewDrafts: string[] = [];
   private readonly prompt: string;
   private readonly previousAssistant: string | undefined;
 
@@ -138,7 +140,11 @@ export class ProjectMemoryTurn {
   }
 
   setGeneralDelivery(refs: string[], afterEntry: string) {
-    this.generalDeliveries = refs.map((ref) => ({ ref, after_entry: afterEntry }));
+    for (const ref of refs) {
+      if (!this.generalDeliveries.some((delivery) => delivery.ref === ref && delivery.after_entry === afterEntry)) {
+        this.generalDeliveries.push({ ref, after_entry: afterEntry });
+      }
+    }
   }
 
   queueProposal(callId: string, candidate: MemoryProposal, replaces?: string) {
@@ -179,17 +185,18 @@ export class ProjectMemoryTurn {
       const segment = pending.slice(start, userStarts[index + 1]);
       if (this.completed.has(segment[0].id)) continue;
       if (!segment.some((entry) => entry.type === "message" && entry.message.role === "assistant")) continue;
-      await this.capture(segment, call, turnId);
+      await this.capture(segment, call, turnId, ctx.cwd);
       this.completed.add(segment[0].id);
     }
   }
 
-  private async capture(segment: BranchEntry[], call: EngineCall, turnId: string) {
+  private async capture(segment: BranchEntry[], call: EngineCall, turnId: string, cwd: string) {
     const episode = collectEpisode(segment);
     const entries = new Map(segment.map((entry) => [entry.id, entry]));
     const measurements: JsonObject[] = [];
     const rejections: JsonObject[] = [];
     const order = new Map(segment.map((entry, index) => [entry.id, index]));
+    const reviewed = [...this.receipts.values()].some(({ start }) => start.probe.review) ? reviewScopes(cwd) : {};
     const feedback: JsonObject[] = [];
     for (const step of episode.tool_steps) {
       const receipt = this.receipts.get(step.call_id);
@@ -202,6 +209,18 @@ export class ProjectMemoryTurn {
       if (!source || source.command !== start.command) {
         rejections.push({ ...locate, reason: "source_mismatch" });
         continue;
+      }
+      if (start.probe.review) {
+        if (start.variant !== null) continue;
+        const sameProbe = episode.tool_steps.filter((item) =>
+          this.receipts.get(item.call_id)?.start.probe.id === start.probe.id
+          && this.receipts.get(item.call_id)?.start.variant === null);
+        const earlierOrParallel = episode.tool_steps.some((item) => item !== step
+          && (!item.call || order.get(item.call.entry_id)! <= order.get(step.result!.entry_id)!));
+        if (reviewed[start.probe.id] !== start.scope || earlierOrParallel || sameProbe.length !== 1) {
+          rejections.push({ ...locate, reason: reviewed[start.probe.id] !== start.scope ? "scope_changed" : "ambiguous_measurement" });
+          continue;
+        }
       }
       const observed = readProbeValue(source.result.content);
       const rejection = receipt.rejection ?? (source.result.isError ? "tool_error" : observed === undefined ? "invalid_output" : null);
@@ -220,6 +239,7 @@ export class ProjectMemoryTurn {
         ...locate, probe: start.probe.id, scope: start.scope, variant: start.variant,
         command: start.command, observed,
         expected: start.variant === null ? null : start.probe.variants[start.variant].expect,
+        ...(start.probe.review ? { review: true } : {}),
       });
     }
     const generalUsage = collectGeneralUsage(segment, this.generalDeliveries);
@@ -228,18 +248,31 @@ export class ProjectMemoryTurn {
       : await call("capture_memory", { ...episode, measurements, rejections, feedback, turn_id: turnId,
         ...(generalUsage.length ? { general_usage: generalUsage } : {}),
       });
+    if (Array.isArray(saved.decisions)) {
+      for (const item of saved.decisions) {
+        if (typeof item.draft === "string") this.reviewDrafts.push(item.draft);
+      }
+    }
+    const reading = reviewReading(segment, episode);
     for (const step of episode.tool_steps) {
       const proposal = this.proposals.get(step.call_id);
       if (!proposal || step.tool_name !== "rem_propose_memory" || !step.call || !step.result || step.result.is_error) continue;
       try {
         await call("save_general_drafts", {
-          episode: saved.id, proposal_call: step.call_id, model: "pi-agent",
+          episode: saved.id, proposal_call: step.call_id, model: "pi-agent", reading,
           candidates: [proposal.candidate], replaces: proposal.replaces,
         });
       } catch (error) {
         // A stale replacement must not roll back the episode or its other drafts.
         this.proposalErrors.push(error instanceof Error ? error.message : "unknown error");
       }
+    }
+    if (!reading || !generalUsage.some((item) => item.withheld_after_entry === reading.entry)) return;
+    try {
+      const review = await call("compare_general", { episode: saved.id, reading });
+      if (typeof review.draft === "string") this.reviewDrafts.push(review.draft);
+    } catch (error) {
+      this.proposalErrors.push(error instanceof Error ? error.message : "comparison failed");
     }
   }
 
@@ -275,16 +308,27 @@ export class ProjectMemoryTurn {
     return null;
   }
 
-  async recall(cwd: string, call: EngineCall) {
+  async recall(cwd: string, call: EngineCall, anchor?: string) {
     if (!this.hasProbes) return "";
     this.activeRefs = [];
     const hint = await recallProjectMemory(probeScopes(cwd), this.prompt, call, this.measuredBaselines);
-    const fresh = hint.refs.map((ref) => ref.id).filter((ref) => !this.delivered.has(ref));
+    const reviewed = hint.refs.filter((ref) => ref.id.startsWith("gm"));
+    const newReviews = reviewed.filter((ref) => !this.delivered.has(ref.id));
+    if (newReviews.length) {
+      if (!anchor) return "";
+      const refs = newReviews.map((ref) => ref.id);
+      const receipt = await call("deliver_general", { refs, after_entry: anchor, review_scopes: reviewScopes(cwd) });
+      if (!receipt.recorded) return "";
+      this.setGeneralDelivery(refs, anchor);
+      refs.forEach((ref) => this.delivered.add(ref));
+    }
+    const local = hint.refs.filter((ref) => ref.id.startsWith("mem"));
+    const fresh = local.map((ref) => ref.id).filter((ref) => !this.delivered.has(ref));
     if (fresh.length) {
       const acknowledged = await call("record_memory_delivery", { refs: fresh }).catch(() => null);
       if (acknowledged?.recorded) fresh.forEach((ref) => this.delivered.add(ref));
     }
-    this.activeRefs = hint.refs.filter((ref) => this.delivered.has(ref.id));
+    this.activeRefs = local.filter((ref) => this.delivered.has(ref.id));
     return hint.content;
   }
 }
@@ -299,11 +343,13 @@ type Card = {
   evidence: string[];
 };
 type Group = { probe: string; scope: string; cards: Card[]; historical: string | null;
+  review?: { status: string; id?: string; value?: unknown; observation?: string };
   blocked?: { episode: string } };
 
 export async function recallProjectMemory(scopes: ProbeScope[], prompt: string, call: EngineCall,
   measuredBaselines: ReadonlySet<string> = new Set()) {
   const probes = relevantProbes(scopes, prompt).map(({ id, scope }) => ({ id, scope,
+    review: scopes.some((item) => item.probe.id === id && item.probe.review),
     decision: scopes.some((item) => item.probe.id === id && concernsBaseline(item.probe, prompt)),
   }));
   if (!probes.length) return { content: "", refs: [] };
@@ -312,11 +358,11 @@ export async function recallProjectMemory(scopes: ProbeScope[], prompt: string, 
   const lines: string[] = [];
   const refs = new Map<string, RecallRef>();
   let bytes = 0;
-  function add(line: string, ref: RecallRef) {
+  function add(line: string, ref?: RecallRef) {
     const size = Buffer.byteLength(line, "utf8") + 1;
     if (bytes + size > 2100) return false;
     lines.push(line);
-    refs.set(ref.id, ref);
+    if (ref) refs.set(ref.id, ref);
     bytes += size;
     return true;
   }
@@ -325,8 +371,20 @@ export async function recallProjectMemory(scopes: ProbeScope[], prompt: string, 
     if (!current) continue;
     const { probe } = current;
     const prefix = probe.id + " (" + group.scope.slice(0, 8) + ")";
-    const open = group.cards.some((card) => card.kind === "uncertainty" && card.status === "open");
     const measured = measuredBaselines.has(probe.id);
+    if (group.review) {
+      const { status, id, value, observation } = group.review;
+      if (measured || status === "withdrawn") continue;
+      if (status === "approved" && id && observation) {
+        const check = " Files unchanged. Optional check before overrides: " + JSON.stringify(probe.baseline) + ".";
+        add(`${prefix} approved baseline ${JSON.stringify(value)} [${id}, ${observation}].` + check,
+          { id, probe: probe.id, scope: group.scope });
+      } else {
+        add(`${prefix} has no verified current baseline (${status}). Check the current project before relying on this setting.`);
+      }
+      continue;
+    }
+    const open = group.cards.some((card) => card.kind === "uncertainty" && card.status === "open");
     if (group.historical && !open && !measured) {
       add(prefix + " has records under a different scope. Current baseline is unknown. "
         + "If the decision depends on it, verify before overrides with " + JSON.stringify(probe.baseline)

@@ -7,6 +7,7 @@ export type Acceptance = { command: string; artifact: string; expect: Scalar };
 type Variant = { command: string; expect: Scalar; acceptance?: Acceptance };
 type Probe = {
   id: string;
+  review: boolean;
   terms: string[];
   decisionTerms: string[];
   scopeFiles: string[];
@@ -109,8 +110,9 @@ export function probeScopes(cwd: string): ProbeScope[] {
   const commands = new Set<string>();
   const probes: Probe[] = [];
   for (const item of manifest.probes as unknown[]) {
-    const { id, terms, decisionTerms = [], scopeFiles, baseline, variants = {} } = record(item);
+    const { id, terms, decisionTerms = [], scopeFiles, baseline, variants = {}, review = false } = record(item);
     if (typeof id !== "string" || !namePattern.test(id) || seen.has(id)
+      || typeof review !== "boolean"
       || !validTerms(terms) || !terms.length || !validTerms(decisionTerms)
       || !Array.isArray(scopeFiles) || !scopeFiles.length || scopeFiles.length > 8
       || scopeFiles.some((path) => !projectPath(path))
@@ -141,7 +143,7 @@ export function probeScopes(cwd: string): ProbeScope[] {
       if (commands.has(command)) throw new Error("REM probe commands must be unique.");
       commands.add(command);
     }
-    probes.push({ id, terms, decisionTerms, scopeFiles, baseline, variants: rules });
+    probes.push({ id, review, terms, decisionTerms, scopeFiles, baseline, variants: rules });
   }
   const scopes: ProbeScope[] = [];
   for (const probe of probes) {
@@ -149,7 +151,7 @@ export function probeScopes(cwd: string): ProbeScope[] {
       const files = [...new Set(probe.scopeFiles)].sort().map((path) => [path, hash(readProjectFile(cwd, path, 256 * 1024))]);
       // Query terms affect retrieval only. Commands, expectations, and watched files define the experiment.
       const measurements = Object.entries(probe.variants).sort().map(([name, { command, expect }]) => [name, { command, expect }]);
-      const scope = hash(JSON.stringify([probe.id, probe.baseline, measurements, files]));
+      const scope = hash(JSON.stringify([probe.id, probe.baseline, measurements, files, ...(probe.review ? ["review"] : [])]));
       scopes.push({ probe, scope });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -157,6 +159,15 @@ export function probeScopes(cwd: string): ProbeScope[] {
     }
   }
   return scopes;
+}
+
+export function reviewScopes(cwd: string): Record<string, string> {
+  try {
+    return Object.fromEntries(probeScopes(cwd).filter(({ probe }) => probe.review).map(({ probe, scope }) => [probe.id, scope]));
+  } catch {
+    // Unreadable manifests must never authorize an old measurement.
+    return {};
+  }
 }
 
 export function matchAcceptance(scopes: ProbeScope[], command: unknown) {

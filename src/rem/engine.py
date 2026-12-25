@@ -15,6 +15,7 @@ from . import general_memory, project_memory, tasks
 MEMORY_OPERATIONS = {
     "capture_memory": project_memory.capture_memory,
     "save_general_drafts": general_memory.save_drafts,
+    "compare_general": general_memory.compare_general,
     "review_general_draft": general_memory.review_draft,
     "recall_general": general_memory.recall_general,
     "general_search_page": general_memory.general_search_page,

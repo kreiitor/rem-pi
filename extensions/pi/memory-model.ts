@@ -1,7 +1,7 @@
 export type MemoryModelMessage = { role: "system" | "user"; content: string };
 
 export interface MemoryModel {
-  complete(messages: readonly MemoryModelMessage[], signal?: AbortSignal): Promise<{ model: string; content: string }>;
+  complete(messages: readonly MemoryModelMessage[], signal?: AbortSignal): Promise<{ model: string; content: string; usage?: unknown }>;
 }
 
 export function memoryEndpoint(env = process.env) {
@@ -48,11 +48,14 @@ export function configuredMemoryModel(env = process.env): MemoryModel {
   const apiKey = env.REM_MEMORY_API_KEY;
   const timeout = numberSetting(env, "REM_MEMORY_TIMEOUT_MS", 90000, 1000, 300000);
   const temperature = numberSetting(env, "REM_MEMORY_TEMPERATURE", 0, 0, 2, false);
-  const maxTokens = numberSetting(env, "REM_MEMORY_MAX_TOKENS", 850, 1, 32768);
+  const path = url.pathname.replace(/\/+$/, "");
+  const api = env.REM_MEMORY_API ?? (path.endsWith("/responses") ? "responses" : "chat");
+  if (api !== "responses" && api !== "chat") throw new Error("REM_MEMORY_API must be chat or responses.");
+  const responses = api === "responses";
+  const maxTokens = numberSetting(env, "REM_MEMORY_MAX_TOKENS", responses ? 4096 : 850, responses ? 16 : 1, 32768);
   const jsonMode = env.REM_MEMORY_JSON_MODE ?? "1";
   if (jsonMode !== "0" && jsonMode !== "1") throw new Error("REM_MEMORY_JSON_MODE must be 0 or 1.");
-  const path = url.pathname.replace(/\/+$/, "");
-  url.pathname = path.endsWith("/chat/completions") ? path : path + "/chat/completions";
+  url.pathname = path.replace(/\/(?:chat\/completions|responses)$/, "") + (responses ? "/responses" : "/chat/completions");
 
   return {
     async complete(messages, signal) {
@@ -65,18 +68,29 @@ export function configuredMemoryModel(env = process.env): MemoryModel {
         },
         signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
         redirect: "error",
-        body: JSON.stringify({
+        body: JSON.stringify(responses ? {
+          model, input: messages, max_output_tokens: maxTokens, store: false, stream: false,
+          ...(env.REM_MEMORY_EFFORT ? { reasoning: { effort: env.REM_MEMORY_EFFORT } } : {}),
+          ...(jsonMode === "1" ? { text: { format: { type: "json_object" } } } : {}),
+        } : {
           model, temperature, max_tokens: maxTokens, stream: false, messages,
           ...(jsonMode === "1" ? { response_format: { type: "json_object" } } : {}),
         }),
       });
       if (!response.ok) throw new Error("Memory model returned HTTP " + response.status);
       const body = await response.json();
-      const content: unknown = body?.choices?.[0]?.message?.content;
-      if (typeof content !== "string" || content.length > 10000) {
+      let content: unknown = body?.choices?.[0]?.message?.content;
+      if (responses) {
+        if (body?.status !== "completed" || !Array.isArray(body.output)) throw new Error("Incomplete memory response.");
+        const parts = body.output.filter((item: { type: string }) => item.type === "message")
+          .flatMap((item: { content: unknown[] }) => item.content);
+        if (parts.some((part: { type: string }) => part?.type !== "output_text")) throw new Error("Memory response refused.");
+        content = parts.map((part: { text: string }) => part.text).join("");
+      }
+      if (typeof content !== "string" || !content.trim() || content.length > 10000) {
         throw new Error("Invalid memory model response.");
       }
-      return { model: typeof body.model === "string" ? body.model : model, content };
+      return { model: typeof body.model === "string" ? body.model : model, content, usage: body.usage };
     },
   };
 }

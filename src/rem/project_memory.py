@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS rem_measurements (
     probe TEXT NOT NULL, scope TEXT NOT NULL, variant TEXT,
     body TEXT NOT NULL, recorded_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS rem_measurements_by_scope ON rem_measurements(probe, scope, id);
 CREATE TABLE IF NOT EXISTS rem_memory_versions (
     id INTEGER PRIMARY KEY, probe TEXT NOT NULL, scope TEXT NOT NULL,
     memory_key TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -42,7 +43,8 @@ NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 SCOPE = re.compile(r"[0-9a-f]{64}")
 SCALAR = re.compile(r"[a-zA-Z0-9_.-]{1,48}")
 COMMAND = re.compile(r"[^\x00-\x1f\x7f]{1,300}")
-REJECTED = {"tool_error", "invalid_output", "scope_changed", "source_mismatch", "intervention_precedes_baseline"}
+REJECTED = {"tool_error", "invalid_output", "scope_changed", "source_mismatch", "intervention_precedes_baseline",
+            "ambiguous_measurement"}
 
 
 def _matches(pattern, value):
@@ -194,7 +196,8 @@ def capture_memory(store, session, payload, config):
     for item in measurements:
         fields = {"call_id", "call_entry_id", "result_entry_id", "probe", "scope", "variant",
                   "command", "observed", "expected"}
-        if not isinstance(item, dict) or set(item) != fields or not isinstance(item["call_id"], str):
+        if (not isinstance(item, dict) or set(item) not in (fields, fields | {"review"})
+                or not isinstance(item["call_id"], str) or type(item.get("review", False)) is not bool):
             raise RemError("BAD_REQUEST")
         call = item["call_id"]
         step = steps.get(call)
@@ -205,6 +208,8 @@ def capture_memory(store, session, payload, config):
         if item["variant"] is None:
             if item["expected"] is not None:
                 raise RemError("BAD_REQUEST")
+        elif item.get("review"):
+            raise RemError("BAD_REQUEST")
         elif not _matches(NAME, item["variant"]) or not _scalar(item["expected"]):
             raise RemError("BAD_REQUEST")
         seen.add(call)
@@ -214,6 +219,11 @@ def capture_memory(store, session, payload, config):
     for item in sorted(measurements, key=lambda value: order[value["result_entry_id"]]):
         call_entry = entries[item["call_entry_id"]]
         result_entry = entries[item["result_entry_id"]]
+        if item.get("review") and any(
+            step["call_id"] != item["call_id"] and (not step["call"] or order[step["call"]["entry_id"]] <= order[item["result_entry_id"]])
+            for step in steps.values()
+        ):
+            raise RemError("BAD_SCOPE")
         origin = digest([item["call_id"], call_entry["entry_id"], call_entry["timestamp"],
                          result_entry["entry_id"], result_entry["timestamp"]])
         body = {key: item[key] for key in ("call_id", "call_entry_id", "result_entry_id", "command",
@@ -230,6 +240,11 @@ def capture_memory(store, session, payload, config):
             continue
         record = db.execute("SELECT * FROM rem_measurements WHERE id=?", (insert.lastrowid,)).fetchone()
         source = _source_record(record)
+        if item.get("review"):
+            from .general_memory import propose_probe
+            review = propose_probe(store, session, source, config)
+            decisions.append({"call_id": item["call_id"], "observation": source["id"], "phase": "review", **review})
+            continue
         if source["variant"] is None:
             db.execute("DELETE FROM rem_blocked_baseline WHERE probe=? AND scope=?", (source["probe"], source["scope"]))
         changes = _learn(db, source)
@@ -343,11 +358,16 @@ def recall_memory(store, session, payload, config):
         raise RemError("BAD_REQUEST")
     groups = []
     for candidate in query:
-        if (not isinstance(candidate, dict) or set(candidate) not in ({"id", "scope"}, {"id", "scope", "decision"})
+        if (not isinstance(candidate, dict) or not {"id", "scope"} <= set(candidate) <= {"id", "scope", "decision", "review"}
+                or type(candidate.get("review", False)) is not bool
                 or type(candidate.get("decision", False)) is not bool
                 or not _matches(NAME, candidate["id"]) or not _matches(SCOPE, candidate["scope"])):
             raise RemError("BAD_REQUEST")
         probe, scope = candidate["id"], candidate["scope"]
+        if candidate.get("review"):
+            from .general_memory import reviewed_probe
+            groups.append({"probe": probe, "scope": scope, "review": reviewed_probe(store.db, probe, scope)})
+            continue
         current = store.db.execute(
             """SELECT v.* FROM rem_memory_current c JOIN rem_memory_versions v ON c.id=v.id
                WHERE c.probe=? AND c.scope=? AND v.status IN ('open','supported','conflicted','review')

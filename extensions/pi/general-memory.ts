@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { reviewReading, type collectEpisode } from "./episode.ts";
 import { memoryEndpoint, numberSetting, validatedMemoryUrl, type MemoryModel } from "./memory-model.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -28,7 +29,7 @@ export function configuredSemanticRecall(env = process.env): SemanticRecall | un
   const endpoint = separateEndpoint || memoryEndpoint(env);
   if (!endpoint) throw new Error("Set REM_MEMORY_EMBED_BASE_URL or REM_MEMORY_BASE_URL for semantic recall.");
   const { url } = validatedMemoryUrl(endpoint, env.REM_MEMORY_ALLOW_REMOTE === "1");
-  url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/(?:chat\/completions|embeddings)$/, "") + "/embeddings";
+  url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/(?:chat\/completions|responses|embeddings)$/, "") + "/embeddings";
   const sharedModel = separateEndpoint ? undefined : env.REM_MEMORY_MODEL ?? env.REM_LOCAL_MEMORY_MODEL;
   const model = (env.REM_MEMORY_EMBED_MODEL ?? sharedModel)?.trim();
   if (!model) throw new Error("Set REM_MEMORY_EMBED_MODEL to the embedding service's model ID.");
@@ -134,7 +135,7 @@ export async function distillEpisode(ctx: ExtensionContext, call: EngineCall, mo
       "Report what was measured, under which conditions, and a concrete way to check the same claim. An observation is a belief. A successful reusable procedure is a skill. An override result cannot establish a default.",
       "Allowed kinds: belief (qualified claim), skill (verified procedure), intention (triggered next check), uncertainty (open question).",
       'Return {"candidates":[{"kind":"belief","statement":"short claim","scope":"observed conditions","verify":"how to confirm or disprove","terms":["specific search cue"],"entries":["source entry ID"]}]} or {"candidates":[]}.',
-      "Return at most two candidates. Each needs a user or tool source. Use the given entry IDs. Keep statement under 280 characters, scope under 160, and verify under 200.",
+      "Return at most two candidates. Each needs a user or tool source. Use the given entry IDs. Keep statement under 280 characters, scope under 160, and verify under 500.",
       "If a prior version is provided, suggest at most one replacement of the same kind, using new evidence only. If it does not change the conclusion, scope, or proposed check, return an empty list.",
       "When revising, carry forward each still-valid verification prerequisite and operation order. Name the concrete verifier and any operation that can change the observation. Preserve answer-independent retrieval terms for the same subject and task; do not retain a replaced answer as a new search term.",
       "Describe the conditions of the newly cited measurement in scope. Carry over a prior scope only where those conditions still apply.",
@@ -164,6 +165,7 @@ export async function distillEpisode(ctx: ExtensionContext, call: EngineCall, mo
   }
   const saved = await call("save_general_drafts", {
     episode: id, model: completion.model,
+    reading: reviewReading(ctx.sessionManager.getEntries(), episode as ReturnType<typeof collectEpisode>),
     candidates, replaces,
   });
   const ignored = result.candidates.length - candidates.length;
@@ -285,7 +287,7 @@ const RECALL_HEADER = [
   "If the user asks whether a prior claim holds now, use the card's verify field to collect fresh evidence when permitted. Verify before any action that could change the observation. Otherwise use relevant notes as context.",
   "If a note materially changed your decision, you may add one final-answer line per note in the form REM_USED gm1 | short description of the action and context. Omit the line when unused. This reports your reasoning and does not verify the result.",
 ].join("\n");
-const CARD_BUDGET = 2800;
+const CARD_BUDGET = 3200;
 const CONTEXT_BUDGET = 5200;
 
 function serializeCard(card: Pick<RecallCard, "id" | "kind" | "statement" | "scope" | "verify">) {
