@@ -1,8 +1,10 @@
 import json
 import re
 
-from .domain import RemError, digest, identifier, json_text, now
+from .domain import RemError, digest, identifier, json_text, now, ref_number, require_memory_mode
 from .episodes import get_episode, save_episode
+from .memory_recall import PROBE_LIMIT, save_usage
+from .memory_review import propose_probe, reviewed_probe
 
 MEMORY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS rem_measurements (
@@ -57,12 +59,6 @@ def _scalar(value):
 
 def _ref(prefix, number):
     return f"{prefix}{number}"
-
-
-def _number(prefix, ref):
-    if not isinstance(ref, str) or not re.fullmatch(prefix + r"[1-9][0-9]{0,17}", ref):
-        raise RemError("BAD_REQUEST")
-    return int(ref[len(prefix):])
 
 
 def _source_record(row):
@@ -126,7 +122,7 @@ def _with_observation(db, source, key, kind, value):
                        "incompatible_observations_in_same_scope")
     if current["generation"] == "corroborated":
         return None
-    first = db.execute("SELECT session FROM rem_measurements WHERE id=?", (_number("obs", evidence[0]),)).fetchone()
+    first = db.execute("SELECT session FROM rem_measurements WHERE id=?", (ref_number("obs", evidence[0]),)).fetchone()
     if first["session"] == source["session_id"]:
         return None
     return _revise(db, source, key, kind, "supported", value, [*evidence, ref],
@@ -241,7 +237,6 @@ def capture_memory(store, session, payload, config):
         record = db.execute("SELECT * FROM rem_measurements WHERE id=?", (insert.lastrowid,)).fetchone()
         source = _source_record(record)
         if item.get("review"):
-            from .general_memory import propose_probe
             review = propose_probe(store, session, source, config)
             decisions.append({"call_id": item["call_id"], "observation": source["id"], "phase": "review", **review})
             continue
@@ -269,7 +264,6 @@ def capture_memory(store, session, payload, config):
     if "feedback" in payload:
         _record_feedback(store, session, episode_id, payload, steps, entries, decisions)
     if "general_usage" in payload:
-        from .general_memory import save_usage
         save_usage(store, session, episode_id, payload, config)
     return {**episode, "decisions": decisions}
 
@@ -296,7 +290,7 @@ def _record_feedback(store, session, episode_id, payload, steps, entries, decisi
         if not isinstance(item, dict) or set(item) != {"ref", "probe", "scope", "variant", "call_id", "acceptance"}:
             raise RemError("BAD_REQUEST")
         ref, call_id = item["ref"], item["call_id"]
-        memory_id = _number("mem", ref)
+        memory_id = ref_number("mem", ref)
         if not isinstance(call_id, str) or ref not in delivered:
             raise RemError("BAD_REQUEST")
         version = db.execute("SELECT * FROM rem_memory_versions WHERE id=?", (memory_id,)).fetchone()
@@ -351,10 +345,9 @@ def _acceptance_record(acceptance, step, steps, order, measurement, decision):
 
 
 def recall_memory(store, session, payload, config):
-    if config["mode"] == "observe":
-        raise RemError("DENIED")
+    require_memory_mode(config)
     query = payload.get("probes")
-    if not isinstance(query, list) or len(query) > 4:
+    if not isinstance(query, list) or len(query) > PROBE_LIMIT:
         raise RemError("BAD_REQUEST")
     groups = []
     for candidate in query:
@@ -365,7 +358,6 @@ def recall_memory(store, session, payload, config):
             raise RemError("BAD_REQUEST")
         probe, scope = candidate["id"], candidate["scope"]
         if candidate.get("review"):
-            from .general_memory import reviewed_probe
             groups.append({"probe": probe, "scope": scope, "review": reviewed_probe(store.db, probe, scope)})
             continue
         current = store.db.execute(
@@ -397,7 +389,7 @@ def recall_memory(store, session, payload, config):
 def inspect_memory(store, session, payload, config):
     ref = payload.get("id")
     if isinstance(ref, str) and ref.startswith("obs"):
-        row = store.db.execute("SELECT * FROM rem_measurements WHERE id=?", (_number("obs", ref),)).fetchone()
+        row = store.db.execute("SELECT * FROM rem_measurements WHERE id=?", (ref_number("obs", ref),)).fetchone()
         if row:
             return _source_record(row)
     elif isinstance(ref, str) and ref.startswith("ep"):
@@ -409,7 +401,7 @@ def inspect_memory(store, session, payload, config):
         return {"id": ref, "session_id": episode["session_id"], "decisions": [json.loads(row["detail"]) for row in changes],
                 "feedback": [json.loads(row["body"]) for row in feedback]}
     else:
-        row = store.db.execute("SELECT * FROM rem_memory_versions WHERE id=?", (_number("mem", ref),)).fetchone()
+        row = store.db.execute("SELECT * FROM rem_memory_versions WHERE id=?", (ref_number("mem", ref),)).fetchone()
         if row:
             feedback = store.db.execute(
                 "SELECT episode,body FROM rem_action_feedback WHERE memory_id=? ORDER BY id DESC LIMIT 12", (row["id"],),
@@ -420,7 +412,7 @@ def inspect_memory(store, session, payload, config):
 
 def withdraw_memory(store, session, payload, config):
     ref = payload.get("id")
-    row = store.db.execute("SELECT * FROM rem_memory_versions WHERE id=?", (_number("mem", ref),)).fetchone()
+    row = store.db.execute("SELECT * FROM rem_memory_versions WHERE id=?", (ref_number("mem", ref),)).fetchone()
     if row is None:
         raise RemError("BAD_SCOPE")
     current = _head(store.db, row["probe"], row["scope"], row["memory_key"])
@@ -433,14 +425,13 @@ def withdraw_memory(store, session, payload, config):
 
 
 def record_memory_delivery(store, session, payload, config):
-    if config["mode"] == "observe":
-        raise RemError("DENIED")
+    require_memory_mode(config)
     turn = identifier(payload.get("turn_id"))
     refs = payload.get("refs")
     if not isinstance(refs, list) or not 1 <= len(refs) <= 24:
         raise RemError("BAD_REQUEST")
     for ref in refs:
-        if not store.db.execute("SELECT 1 FROM rem_memory_versions WHERE id=?", (_number("mem", ref),)).fetchone():
+        if not store.db.execute("SELECT 1 FROM rem_memory_versions WHERE id=?", (ref_number("mem", ref),)).fetchone():
             raise RemError("BAD_REQUEST")
     store.audit(session, turn, "memory_context_delivered", refs=refs)
     return {"recorded": True}

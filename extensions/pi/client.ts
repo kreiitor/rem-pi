@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { engineTimeouts, runtimeEnvironment } from "./settings.ts";
 
 type JsonObject = Record<string, unknown>;
 export type ClientOptions = {
@@ -18,7 +19,7 @@ type EngineResponse = {
 };
 
 const FRAME_LIMIT = 64 * 1024;
-const ENGINE_START_TIMEOUT_MS = 4000;
+const PROTOCOL_VERSION = 1;
 const ENGINE_SOURCE = fileURLToPath(new URL("../../src/", import.meta.url));
 
 export function repositoryIdFor(cwd: string): string {
@@ -26,6 +27,7 @@ export function repositoryIdFor(cwd: string): string {
 }
 
 export class RemClient {
+  private readonly timeouts = engineTimeouts();
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly responses = new Map<string, (response: EngineResponse) => void>();
   private closed = false;
@@ -36,10 +38,7 @@ export class RemClient {
     const database = resolve(cwd, options.dataDirectory ?? ".rem");
     this.repositoryId = options.repositoryId ?? repositoryIdFor(cwd);
     const pythonPath = process.env.REM_PYTHONPATH ?? ENGINE_SOURCE;
-    const engineEnv: NodeJS.ProcessEnv = { ...process.env, PYTHONPATH: pythonPath };
-    for (const name of Object.keys(engineEnv)) {
-      if (/^REM_MEMORY_(EMBED_)?API_KEY$/i.test(name)) delete engineEnv[name];
-    }
+    const engineEnv = { ...runtimeEnvironment(), PYTHONPATH: pythonPath };
     this.child = spawn(options.python ?? process.env.REM_PYTHON ?? (process.platform === "win32" ? "python" : "python3"), [
       "-B", "-P", "-m", engineModule, "--data-dir", database,
     ], {
@@ -60,7 +59,7 @@ export class RemClient {
           const line = output.slice(0, newline + 1);
           if (Buffer.byteLength(line, "utf8") > FRAME_LIMIT) throw new Error("REM frame limit");
           const response = JSON.parse(line) as EngineResponse;
-          if (!response || response.v !== 1 || typeof response.request_id !== "string" || typeof response.ok !== "boolean") {
+          if (!response || response.v !== PROTOCOL_VERSION || typeof response.request_id !== "string" || typeof response.ok !== "boolean") {
             throw new Error("Invalid REM response");
           }
           const resolve = this.responses.get(response.request_id);
@@ -104,7 +103,7 @@ export class RemClient {
     }
     const requestId = randomUUID();
     const request = {
-      v: 1,
+      v: PROTOCOL_VERSION,
       request_id: requestId,
       repo_id: this.repositoryId,
       session_id: sessionId,
@@ -119,8 +118,8 @@ export class RemClient {
       const timeout = setTimeout(() => {
         this.responses.delete(requestId);
         reject(new Error("REM timeout"));
-      }, operation === "open" ? ENGINE_START_TIMEOUT_MS
-        : operation === "capture_memory" || operation === "save_episode" ? 1000 : 300);
+      }, operation === "open" ? this.timeouts.startup
+        : operation === "capture_memory" || operation === "save_episode" ? this.timeouts.capture : this.timeouts.request);
       this.responses.set(requestId, (response) => {
         clearTimeout(timeout);
         if (!response.ok) {
@@ -152,7 +151,7 @@ export class RemClient {
     this.closed = true;
     for (const [id, resolve] of this.responses) {
       this.responses.delete(id);
-      resolve({ v: 1, request_id: id, ok: false, error: { code: "STORE_UNAVAILABLE", retryable: true } });
+      resolve({ v: PROTOCOL_VERSION, request_id: id, ok: false, error: { code: "STORE_UNAVAILABLE", retryable: true } });
     }
   }
 }

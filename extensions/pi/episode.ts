@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { reviewTools } from "./settings.ts";
 
 type EpisodeEntry = {
   entry_id: string;
@@ -17,8 +18,8 @@ type ToolStep = {
 type BranchEntry = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>[number];
 
 export function reviewReading(branch: BranchEntry[], episode: { tool_steps: ToolStep[] }) {
-  const trusted = process.env.REM_REVIEW_TOOLS?.split(",").map((name) => name.trim()).filter(Boolean);
-  if (!trusted?.length) return;
+  const trusted = reviewTools();
+  if (!trusted.length) return;
   const step = episode.tool_steps[0];
   if (!step?.call || !step.result || step.result.is_error || !trusted.includes(step.tool_name)
     || step.tool_name.startsWith("rem_")) return;

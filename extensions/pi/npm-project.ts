@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { join } from "node:path";
+import { runtimeEnvironment } from "./settings.ts";
 
 const maxFileBytes = 8 * 1024 * 1024;
 
@@ -67,7 +68,7 @@ export function checkNpmResolution(cwd: string, name: string): string {
     }
   `;
   const result = spawnSync(process.execPath, ["-e", script, "--", join(cwd, "package.json"), name], {
-    cwd, env: { ...process.env, NODE_OPTIONS: "", NODE_PATH: "" },
+    cwd, env: runtimeEnvironment(),
     timeout: 3000, stdio: "ignore", windowsHide: true,
   });
   if (result.error) return (result.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? "timeout" : "environment_error";

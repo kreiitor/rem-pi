@@ -51,6 +51,17 @@ def require_bool(value, code="BAD_REQUEST"):
     return value
 
 
+def ref_number(prefix, ref):
+    if not isinstance(ref, str) or not re.fullmatch(re.escape(prefix) + r"[1-9][0-9]{0,17}", ref):
+        raise RemError("BAD_REQUEST")
+    return int(ref[len(prefix):])
+
+
+def require_memory_mode(config):
+    if config["isolated"] or config["mode"] == "observe":
+        raise RemError("DENIED")
+
+
 def scope_of(value):
     if (
         not isinstance(value, dict) or set(value) != {"module", "deps"}

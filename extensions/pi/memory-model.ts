@@ -1,3 +1,5 @@
+import { numberSetting } from "./settings.ts";
+
 export type MemoryModelMessage = { role: "system" | "user"; content: string };
 
 export interface MemoryModel {
@@ -8,15 +10,10 @@ export function memoryEndpoint(env = process.env) {
   return (env.REM_MEMORY_BASE_URL ?? env.REM_LOCAL_MEMORY_URL)?.trim();
 }
 
-export function numberSetting(env: NodeJS.ProcessEnv, name: string, fallback: number,
-  min: number, max: number, integer = true): number {
-  const raw = env[name]?.trim();
-  if (raw === undefined) return fallback;
-  const value = Number(raw);
-  if (!raw || !Number.isFinite(value) || (integer && !Number.isInteger(value)) || value < min || value > max) {
-    throw new Error(name + " must be " + (integer ? "an integer" : "a number") + " between " + min + " and " + max + ".");
-  }
-  return value;
+export function serviceUrl(url: URL, api: "chat" | "responses" | "embeddings") {
+  const base = url.pathname.replace(/\/+$/, "").replace(/\/(?:chat\/completions|responses|embeddings)$/, "");
+  url.pathname = base + (api === "chat" ? "/chat/completions" : "/" + api);
+  return url;
 }
 
 export function validatedMemoryUrl(endpoint: string, allowRemote: boolean) {
@@ -55,7 +52,7 @@ export function configuredMemoryModel(env = process.env): MemoryModel {
   const maxTokens = numberSetting(env, "REM_MEMORY_MAX_TOKENS", responses ? 4096 : 850, responses ? 16 : 1, 32768);
   const jsonMode = env.REM_MEMORY_JSON_MODE ?? "1";
   if (jsonMode !== "0" && jsonMode !== "1") throw new Error("REM_MEMORY_JSON_MODE must be 0 or 1.");
-  url.pathname = path.replace(/\/(?:chat\/completions|responses)$/, "") + (responses ? "/responses" : "/chat/completions");
+  serviceUrl(url, api);
 
   return {
     async complete(messages, signal) {

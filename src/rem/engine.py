@@ -9,20 +9,20 @@ from .domain import (
 )
 from .store import Store
 from .episodes import get_episode, save_episode
-from . import general_memory, project_memory, tasks
+from . import general_memory, memory_recall, memory_review, project_memory, tasks
 
 
 MEMORY_OPERATIONS = {
     "capture_memory": project_memory.capture_memory,
     "save_general_drafts": general_memory.save_drafts,
-    "compare_general": general_memory.compare_general,
+    "compare_general": memory_review.compare_general,
     "review_general_draft": general_memory.review_draft,
-    "recall_general": general_memory.recall_general,
-    "general_search_page": general_memory.general_search_page,
+    "recall_general": memory_recall.recall_general,
+    "general_search_page": memory_recall.general_search_page,
     "task_checkpoint": tasks.task_operation,
     "inspect_general": general_memory.inspect_general,
     "restore_general": general_memory.restore_general,
-    "deliver_general": general_memory.deliver_general,
+    "deliver_general": memory_recall.deliver_general,
     "recall_memory": project_memory.recall_memory,
     "inspect_memory": project_memory.inspect_memory,
     "withdraw_memory": project_memory.withdraw_memory,
@@ -69,8 +69,8 @@ class Engine:
             if operation != "open":
                 if not row or not self._authorized(row["token"], payload):
                     raise RemError("DENIED")
-                mode = json.loads(row["config"])["mode"]
-                if mode == "observe" and operation in ("lookup", "plan_check", "report_offer"):
+                config = json.loads(row["config"])
+                if config["mode"] == "observe" and operation in ("lookup", "report_offer"):
                     raise RemError("DENIED")
 
             request_digest = digest(request)
@@ -91,9 +91,9 @@ class Engine:
                 elif operation == "get_episode":
                     result = get_episode(store.db, payload)
                 elif operation in MEMORY_OPERATIONS:
-                    result = MEMORY_OPERATIONS[operation](store, session, payload, json.loads(row["config"]))
+                    result = MEMORY_OPERATIONS[operation](store, session, payload, config)
                 else:
-                    result = getattr(self, operation)(store, session, payload, json.loads(row["config"]))
+                    result = getattr(self, operation)(store, session, payload, config)
                 if cache:
                     store.db.execute(
                         "INSERT INTO requests(id,digest,response) VALUES (?,?,?)",

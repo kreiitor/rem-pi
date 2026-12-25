@@ -36,6 +36,7 @@ API 地址与模型 ID 是通常需要填写的两项。默认配置按项目存
 | `REM_MEMORY_JSON_MODE`、`REM_MEMORY_TIMEOUT_MS` | 默认分别是 `1`、`90000` 毫秒。服务不支持 JSON 模式可设 `0`，返回值仍须为 JSON。 |
 | `REM_MEMORY_TEMPERATURE`、`REM_MEMORY_MAX_TOKENS` | Chat 默认温度 0，可设 0 到 2，输出上限默认 850，可设 1 到 32768。Responses 不发温度，输出上限含推理，默认 4096，可设 16 到 32768。文本上限 10000 字符。 |
 | `REM_EMBED_TIMEOUT_MS`、`REM_RELEVANCE_TIMEOUT_MS`、`REM_RANKER_TIMEOUT_MS` | 嵌入、相关性判断和自定义排序的超时默认分别为 12000、8000、1200 毫秒，范围 1 到 300000。超时或配置无效时回退到本地规则。 |
+| `REM_ENGINE_START_TIMEOUT_MS`、`REM_ENGINE_CAPTURE_TIMEOUT_MS`、`REM_ENGINE_TIMEOUT_MS` | Python 引擎启动、经历封存、其余请求的超时，默认分别为 4000、1000、300 毫秒。可设为 1 到 300000 的整数。错误值可用 `/rem setup` 排查。 |
 | `REM_MODE` | 未配置 API 时手动启用。设 `suggest` 可直接自动启用，`off` 可关闭因 API 配置产生的自动启用。 |
 | `REM_GENERAL_MEMORY` | 默认开启，设 `0` 关闭通用自动采集和注入，仍可手动采集。 |
 | `REM_SEMANTIC_RECALL` | 配置嵌入地址或模型时自动开启。嵌入与记忆模型共用地址时，也可用 `1` 显式开启。`0` 关闭。 |
@@ -43,12 +44,14 @@ API 地址与模型 ID 是通常需要填写的两项。默认配置按项目存
 | `REM_MEMORY_EMBED_MODEL` | 独立嵌入地址必须指定模型 ID。共用地址时未填写则复用记忆模型 ID。 |
 | `REM_MEMORY_EMBED_QUERY_PREFIX` | 默认空。可按嵌入模型说明设置查询前缀。 |
 | `REM_RECALL_RELEVANCE` | 语义检索成功且已配置记忆模型时，用一次模型请求检查卡片是否适用于任务。`0` 使用本地规则。 |
-| `REM_SEMANTIC_MIN_SCORE`、`REM_SEMANTIC_MIN_MARGIN` | 本地规则的语义分数下限与候选组的最小分差，默认分别为 `0.78` 和 `0.08`，均可设为 0 到 1。只影响本地筛选。 |
+| `REM_SEMANTIC_MIN_SCORE`、`REM_SEMANTIC_MIN_MARGIN` | 本地规则的语义分数下限与候选组的最小分差，默认分别为 `0.78` 和 `0.08`，均可设为 0 到 1。配置无效时关闭语义路径，保留文本检索并在 `/rem setup` 显示原因。 |
 | `REM_AGENT_PROPOSALS` | 默认关闭。设为 `1` 后，Agent 可调用 `rem_propose_memory` 提交带 entry 引用的待审候选，不能直接发布长期记忆。 |
 | `REM_REVIEW_TOOLS` | 默认空。用英文逗号分隔可信的无参数只读工具名，允许 REM 对照同一工具的两次读数并生成待审修订。详见[读数变化](#读数变化)。 |
 | `REM_TASK_CHECKPOINTS` | 默认关闭。设为 `1` 后启用 `rem_checkpoint`，保存按任务 ID 隔离的可恢复计划。任务完成或取消会清理计划正文。 |
 | `REM_PYTHON`、`REM_DATA_DIR` | Python 默认在 Windows 找 `python`，在 macOS 和 Linux 找 `python3`。数据默认放在项目 `.rem/`。 |
 | `REM_PYTHONPATH` | 可选的引擎开发覆盖。正常安装自动使用包内 `src/`。 |
+
+引擎和依赖检查进程仅继承运行时所需的路径、临时目录、语言和系统设置。模型服务密钥留在 Pi 进程。使用独立嵌入地址时需单独指定模型及凭据，聊天服务的密钥不会转发给它。
 
 ## 模型适配
 

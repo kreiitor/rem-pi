@@ -1,8 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from .domain import RemError, identifier, require_int
-from .general_memory import _isolate
+from .domain import RemError, identifier, require_int, require_memory_mode
 
 
 TASK_SCHEMA = """
@@ -27,7 +26,7 @@ def expire_tasks(db):
 
 
 def task_operation(store, session, payload, config):
-    _isolate(config)
+    require_memory_mode(config)
     db = store.db
     action = payload.get("action")
     if action == "start":

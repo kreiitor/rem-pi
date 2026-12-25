@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { RemClient, repositoryIdFor, type ClientOptions } from "./client.ts";
 import { Type } from "typebox";
-import { collectLatestEpisode } from "./episode.ts";
+import { memoryCommand } from "./commands.ts";
+import { engineTimeouts, reviewTools, semanticLimits, taskCheckpointsEnabled } from "./settings.ts";
 import {
-  configuredSemanticRecall, distillEpisode, episodeSources, formatGeneralRecall, generalObservations, previewRecallCard, recallGeneral,
+  configuredSemanticRecall, formatGeneralRecall, generalObservations, recallGeneral,
   type GeneralRecallRanker, type RecallCard, type SemanticRecall,
 } from "./general-memory.ts";
 import { configuredMemoryModel, memoryEndpoint, type MemoryModel } from "./memory-model.ts";
 import { checkNpmResolution, readNpmProject } from "./npm-project.ts";
-import { ProjectMemoryTurn, recallProjectMemory } from "./project-memory.ts";
-import { probeScopes, reviewScopes } from "./probes.ts";
+import { ProjectMemoryTurn } from "./project-memory.ts";
+import { probeScopes } from "./probes.ts";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -30,7 +31,6 @@ type Runtime = {
   turnId: string;
   token: string;
   mode: "suggest";
-  enabled: boolean;
   toolActions: number;
   memoryInputBound: number;
   projectMemory?: ProjectMemoryTurn;
@@ -52,26 +52,16 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
     return process.env.REM_GENERAL_MEMORY !== "0";
   }
 
-  function taskEnabled() {
-    return process.env.REM_TASK_CHECKPOINTS === "1";
-  }
-
   let semantic: SemanticRecall | undefined = options.semanticRecall;
   let semanticError: string | undefined;
+  let semanticGate: ReturnType<typeof semanticLimits> = {};
   try {
+    semanticGate = semanticLimits();
     semantic ??= configuredSemanticRecall();
   } catch (error) {
+    semantic = undefined;
     semanticError = error instanceof Error ? error.message : "Invalid semantic recall configuration.";
   }
-  const scoreSetting = (value: string | undefined) => {
-    if (!value?.trim()) return undefined;
-    const score = Number(value);
-    return Number.isFinite(score) && score >= 0 && score <= 1 ? score : undefined;
-  };
-  const semanticGate = {
-    threshold: scoreSetting(process.env.REM_SEMANTIC_MIN_SCORE),
-    margin: scoreSetting(process.env.REM_SEMANTIC_MIN_MARGIN),
-  };
   let relevance: MemoryModel | undefined;
   if (semantic && !options.recallRanker && process.env.REM_RECALL_RELEVANCE !== "0") {
     try {
@@ -84,37 +74,39 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
     return recallGeneral(prompt, call, options.recallRanker, semantic, semanticGate, relevance, diagnostics);
   }
 
-  async function saveLatestEpisode(ctx: ExtensionContext, active: Runtime) {
-    const episode = collectLatestEpisode(ctx);
-    const saved = await active.client.call("save_episode", {
-      token: active.token, ...episode,
-    }, active.sessionId);
-    return { episode, saved };
-  }
-
   function memoryCall(active: Runtime) {
     return (operation: string, payload: JsonObject) => active.client.call(operation, {
-      token: active.token, ...(operation === "get_episode" ? {} : { turn_id: active.turnId }), ...payload,
+      token: active.token, ...(operation === "get_episode" || operation === "save_episode" ? {} : { turn_id: active.turnId }), ...payload,
     }, active.sessionId);
+  }
+
+  async function closeSession(stop: "shutdown" | "disabled") {
+    const previous = runtime;
+    runtime = null;
+    if (!previous) return;
+    try {
+      await previous.client.call("close", {
+        token: previous.token,
+        turn_id: previous.turnId,
+        stop,
+        usage: { tool_actions: previous.toolActions },
+      }, previous.sessionId);
+    } catch {
+      // Shutting down Pi must not wait for a failed engine.
+    }
+    previous.client.close();
   }
 
   async function startSession(ctx: ExtensionContext, reason: string): Promise<Runtime> {
-    if (runtime) {
-      const previous = runtime;
-      runtime = null;
-      try {
-        await previous.client.call("close", {
-          token: previous.token,
-          turn_id: previous.turnId,
-          stop: "shutdown",
-          usage: {},
-        }, previous.sessionId);
-      } catch {
-        // Starting another session must not depend on the old engine still being available.
-      }
-      previous.client.close();
+    if (runtime) await closeSession("shutdown");
+    let client: RemClient;
+    try {
+      client = new RemClient(ctx.cwd, options);
+    } catch (error) {
+      startFailure = error instanceof Error && error.message.startsWith("REM_ENGINE_")
+        ? error.message : "REM could not start the configured Python interpreter.";
+      throw error;
     }
-    const client = new RemClient(ctx.cwd, options);
     const sessionId = ctx.sessionManager.getSessionId();
     const mode = "suggest";
     try {
@@ -129,7 +121,6 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
         turnId: randomUUID(),
         token: String(started.token),
         mode,
-        enabled: true,
         toolActions: 0,
         memoryInputBound: 0,
       };
@@ -150,11 +141,7 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
     const automatic = options.autoStart || process.env.REM_MODE === "suggest"
       || (process.env.REM_MODE !== "off" && (options.memoryModel !== undefined || Boolean(memoryEndpoint())));
     if (activation === "disabled" || (activation === "automatic" && !automatic)) {
-      if (runtime) {
-        const previous = runtime;
-        runtime = null;
-        previous.client.close();
-      }
+      await closeSession("shutdown");
       return;
     }
     try {
@@ -164,7 +151,7 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
     }
   });
 
-  if (taskEnabled()) {
+  if (taskCheckpointsEnabled()) {
     pi.registerTool({
       name: "rem_checkpoint",
       label: "Manage REM task checkpoint",
@@ -178,7 +165,7 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
       }, { additionalProperties: false }),
       execute: async (_id, params, _signal, _update, ctx) => {
         const active = runtime;
-        if (!active?.enabled || !ctx.sessionManager.getSessionFile() || ctx.sessionManager.getSessionId() !== active.sessionId) {
+        if (!active || !ctx.sessionManager.getSessionFile() || ctx.sessionManager.getSessionId() !== active.sessionId) {
           throw new Error("A persisted Pi session with REM enabled is required.");
         }
         if (!["start", "read", "write"].includes(params.action)) throw new Error("Unsupported checkpoint action.");
@@ -206,7 +193,7 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
       }, { additionalProperties: false }),
       execute: async (id, { candidate, replaces }, _signal, _update, ctx) => {
         const active = runtime;
-        if (!active?.enabled || !active.projectMemory || !generalEnabled() || !ctx.sessionManager.getSessionFile()
+        if (!active || !active.projectMemory || !generalEnabled() || !ctx.sessionManager.getSessionFile()
           || ctx.sessionManager.getSessionId() !== active.sessionId) {
           throw new Error("Persistent Pi session memory is unavailable.");
         }
@@ -263,7 +250,7 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
   }
 
   pi.on("before_agent_start", async (event, ctx) => {
-    if (!runtime?.enabled) return;
+    if (!runtime) return;
     const prompt = event.messageType === "user" ? event.prompt : event.message.content.toString();
     runtime.turnId = randomUUID();
     runtime.toolActions = 0;
@@ -295,7 +282,7 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
     });
     const withoutMemory = base.length === event.messages.length ? undefined : { messages: base };
     const active = runtime;
-    if (!active?.enabled) return withoutMemory;
+    if (!active) return withoutMemory;
     const projectMemory = active.projectMemory;
     if (projectMemory) {
       const call = memoryCall(active);
@@ -376,11 +363,11 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
         // Misconfigured memory must not block Pi's tools.
       }
     }
-    if (runtime?.enabled) runtime.toolActions += 1;
+    if (runtime) runtime.toolActions += 1;
   });
 
   pi.on("tool_execution_end", async (event: ToolExecutionEndEvent, ctx) => {
-    if (!runtime?.enabled || !runtime.turnId) return;
+    if (!runtime || !runtime.turnId) return;
     if (event.toolName === "bash") {
       runtime.projectMemory?.finish(ctx.cwd, event.toolCallId, event.isError, event.result.content);
     }
@@ -388,7 +375,7 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
 
   pi.on("agent_settled", async (event, ctx) => {
     const active = runtime;
-    if (!active?.enabled) return;
+    if (!active) return;
     if (!event.aborted && active.projectMemory) {
       try {
         await active.projectMemory.settle(ctx, (operation, payload) => active.client.call(operation, {
@@ -416,30 +403,21 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
     }
   });
 
-  pi.on("session_shutdown", async () => {
-    const previous = runtime;
-    runtime = null;
-    if (!previous) return;
-    try {
-      await previous.client.call("close", {
-        token: previous.token,
-        turn_id: previous.turnId,
-        stop: "shutdown",
-        usage: { tool_actions: previous.toolActions },
-      }, previous.sessionId);
-    } catch {
-      // Shutting down Pi must not wait for a failed engine.
-    }
-    previous.client.close();
-  });
+  pi.on("session_shutdown", () => closeSession("shutdown"));
 
   pi.registerCommand("rem", {
     description: "Inspect, check, or toggle REM project memory",
     handler: async (args, ctx) => {
-      const [command, value] = args.trim().split(/\s+/, 2);
+      const [command] = args.trim().split(/\s+/, 1);
       let commandTurn: { runtime: Runtime; id: string } | undefined;
       try {
         if (command === "setup") {
+          let engineError: string | undefined;
+          try {
+            engineTimeouts();
+          } catch (error) {
+            engineError = error instanceof Error ? error.message : "Invalid engine timeouts.";
+          }
           let modelStatus = "Memory model configuration is valid. Use /rem distill to try it.";
           if (!options.memoryModel) {
             try {
@@ -466,26 +444,16 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
           } catch {
             probeStatus = "Invalid .rem-probes.json or unreadable scope files. Check /rem probes.";
           }
-          ctx.ui.notify([runtime?.enabled ? "REM is on." : "REM is off. Use /rem on.", episodeStatus, probeStatus,
-            recallStatus, relevanceStatus, modelStatus, process.env.REM_REVIEW_TOOLS?.trim()
+          ctx.ui.notify([runtime ? "REM is on." : "REM is off. Use /rem on.", episodeStatus, probeStatus,
+            recallStatus, relevanceStatus, modelStatus, reviewTools().length
               ? "Local reading comparisons enabled for configured tools. Publication requires approval."
               : "Local reading comparisons off. Configure REM_REVIEW_TOOLS for trusted read-only tools.",
-            semanticError, startFailure].filter(Boolean).join("\n"));
+            semanticError, engineError ?? startFailure].filter(Boolean).join("\n"));
           return;
         }
         if (command === "off" || command === "disable") {
           activation = "disabled";
-          const previous = runtime;
-          runtime = null;
-          if (previous) {
-            try {
-              await previous.client.call("close", {
-                token: previous.token, turn_id: previous.turnId, stop: "disabled", usage: {},
-              }, previous.sessionId);
-            } finally {
-              previous.client.close();
-            }
-          }
+          await closeSession("disabled");
           ctx.ui.notify("REM disabled for this session");
           return;
         }
@@ -497,134 +465,8 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
           ctx.ui.notify("REM enabled in " + runtime?.mode + " mode");
           return;
         }
-        if (!runtime || !runtime.enabled) {
+        if (!runtime) {
           ctx.ui.notify("REM is off. Use /rem on to enable memory for this session.");
-          return;
-        }
-        if (command === "probes" && !value) {
-          const scopes = probeScopes(ctx.cwd);
-          if (!scopes.length) {
-            ctx.ui.notify("No active probes. Check .rem-probes.json and its scopeFiles in this project.");
-            return;
-          }
-          const call = memoryCall(runtime);
-          const results = [];
-          for (const { probe, scope } of scopes) {
-            const detail = { id: probe.id, terms: probe.terms, scope: scope.slice(0, 12), baseline: probe.baseline };
-            if (!probe.review) {
-              results.push({ ...detail, mode: "automatic" });
-              continue;
-            }
-            const result = await call("recall_memory", { probes: [{ id: probe.id, scope, review: true }] });
-            const [group] = result.groups as JsonObject[];
-            results.push({ ...detail, mode: "review", review: group.review });
-          }
-          ctx.ui.notify(JSON.stringify(results, null, 2));
-          return;
-        }
-        if (command === "task") {
-          if (!taskEnabled() || !ctx.sessionManager.getSessionFile() || !ctx.isIdle()) {
-            throw new Error("Enable REM_TASK_CHECKPOINTS and use an idle persisted project session.");
-          }
-          const [, action, task, worker, ...extra] = args.trim().split(/\s+/);
-          if (action === "session" && !task) {
-            ctx.ui.notify(runtime.sessionId);
-            return;
-          }
-          if (!task || extra.length || !["read", "grant", "revoke", "completed", "cancelled"].includes(action)
-            || (["grant", "revoke"].includes(action) ? !worker : Boolean(worker))) {
-            throw new Error("Use /rem task session, /rem task read|completed|cancelled <task>, or /rem task grant|revoke <task> <session>.");
-          }
-          const result = await memoryCall(runtime)("task_checkpoint", { action, task, worker });
-          ctx.ui.notify(JSON.stringify(result, null, 2));
-          return;
-        }
-        if (command === "capture") {
-          if (ctx.isIdle() === false) throw new Error("Wait for the current run to settle before capturing it.");
-          const { episode, saved } = await saveLatestEpisode(ctx, runtime);
-          ctx.ui.notify(`REM episode ${saved.id} ${saved.created ? "saved" : "already captured"} (${episode.entries.length} entries, ${episode.tool_steps.length} tool steps). Use /rem episode ${saved.id} to inspect it.`);
-          return;
-        }
-        if (command === "episode" && value) {
-          const episode = await runtime.client.call("get_episode", {
-            token: runtime.token, id: value,
-          }, runtime.sessionId);
-          ctx.ui.notify(JSON.stringify(episode, null, 2));
-          return;
-        }
-        if (command === "sources" && value) {
-          const episode = await memoryCall(runtime)("get_episode", { id: value });
-          ctx.ui.notify(JSON.stringify(episodeSources(ctx, episode), null, 2));
-          return;
-        }
-        if (command === "distill" || command === "rewrite") {
-          if (ctx.isIdle() === false) throw new Error("Use an idle project session.");
-          const [, first, second, extra] = args.trim().split(/\s+/);
-          let id = command === "distill" ? first : second;
-          const replaces = command === "rewrite" ? first : undefined;
-          if ((id !== undefined && !/^ep[1-9]\d*$/.test(id)) || extra || (command === "distill" && second)
-            || (command === "rewrite" && !/^gm[1-9]\d*$/.test(replaces ?? ""))) {
-            throw new Error("Use /rem distill [epN] or /rem rewrite gmN [epN].");
-          }
-          const model = options.memoryModel ?? configuredMemoryModel();
-          if (!id) id = String((await saveLatestEpisode(ctx, runtime)).saved.id);
-          ctx.ui.notify("REM is asking the configured memory model for reviewable candidates.");
-          const result = await distillEpisode(ctx, memoryCall(runtime), model, id, replaces);
-          ctx.ui.notify(JSON.stringify(result, null, 2));
-          return;
-        }
-        if (command === "drafts" && !value) {
-          const result = await memoryCall(runtime)("review_general_draft", { decision: "list" });
-          ctx.ui.notify(JSON.stringify(result, null, 2));
-          return;
-        }
-        if (["draft", "approve", "reject"].includes(command) && /^draft[1-9]\d*$/.test(value ?? "")) {
-          const result = await memoryCall(runtime)("review_general_draft", {
-            id: value, decision: command === "draft" ? "inspect" : command,
-            ...(command === "approve" ? { review_scopes: reviewScopes(ctx.cwd) } : {}),
-          });
-          const budget = command === "draft" && !result.probe ? previewRecallCard({
-            id: String(result.published ?? "gm9999999999999999999"), kind: String(result.kind),
-            statement: String(result.statement), scope: String(result.scope), verify: String(result.verify),
-          }) : undefined;
-          ctx.ui.notify(JSON.stringify({ ...result, ...(budget ? { recall_budget: budget } : {}) }, null, 2));
-          return;
-        }
-        if (command === "restore") {
-          const [, id, head, extra] = args.trim().split(/\s+/);
-          if (!ctx.isIdle() || extra || ![id, head].every((ref) => /^gm[1-9]\d*$/.test(ref ?? ""))) {
-            throw new Error("Use /rem restore <historical gmN> <current gmN> in an idle project session.");
-          }
-          const result = await memoryCall(runtime)("restore_general", { id, expected_head: head });
-          ctx.ui.notify(JSON.stringify(result, null, 2));
-          return;
-        }
-        if ((command === "why" || command === "forget") && /^gm[1-9]\d*$/.test(value ?? "")) {
-          const result = await memoryCall(runtime)("inspect_general", { id: value, withdraw: command === "forget" });
-          ctx.ui.notify(JSON.stringify(result, null, 2));
-          return;
-        }
-        if (command === "recall" && value) {
-          const prompt = args.trim().replace(/^recall\s+/, "");
-          const call = memoryCall(runtime);
-          const hint = await recallProjectMemory(probeScopes(ctx.cwd), prompt, call);
-          const general = await retrieveGeneral(prompt, call, true);
-          const matched = general?.matches.join("\n");
-          const skipped = general?.skipped.map(({ id, bytes, reason }) => `${id} skipped (${reason}, ${bytes} bytes)`).join("\n");
-          const rejected = general?.rejected.length ? "Candidates below relevance requirements: " + general.rejected.join(", ") : "";
-          const content = [hint.content, general?.content].filter(Boolean).join("\n\n");
-          ctx.ui.notify([content || "No relevant REM memory for the current scope.", matched, skipped, rejected]
-            .filter(Boolean).join("\n\n"));
-          return;
-        }
-        if (command === "why" && value && /^(mem|obs|ep)\d+$/.test(value)) {
-          const receipt = await memoryCall(runtime)("inspect_memory", { id: value });
-          ctx.ui.notify(JSON.stringify(receipt, null, 2));
-          return;
-        }
-        if (command === "forget" && value && /^mem\d+$/.test(value)) {
-          const receipt = await memoryCall(runtime)("withdraw_memory", { id: value });
-          ctx.ui.notify(JSON.stringify(receipt, null, 2));
           return;
         }
         if (command === "check" || command === "status" || !command) {
@@ -639,21 +481,7 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
           }
           return;
         }
-        if (command === "why" && value) {
-          const explanation = await runtime.client.call("explain", {
-            token: runtime.token, turn_id: runtime.turnId, id: value,
-          }, runtime.sessionId);
-          ctx.ui.notify(JSON.stringify(explanation));
-          return;
-        }
-        if (command === "forget" && value) {
-          const receipt = await runtime.client.call("withdraw", {
-            token: runtime.token, turn_id: runtime.turnId, id: value, delete: false,
-          }, runtime.sessionId);
-          ctx.ui.notify(JSON.stringify(receipt));
-          return;
-        }
-        ctx.ui.notify("Usage: /rem setup | /rem on | /rem off | /rem probes | /rem capture | /rem episode <id> | /rem recall <task> | /rem why <id> | /rem forget <id> | /rem sources epN | /rem distill [epN] | /rem drafts | /rem draft draftN | /rem approve draftN | /rem reject draftN | /rem rewrite gmN [epN] | /rem restore <historical gmN> <current gmN> | /rem status | /rem check");
+        await memoryCommand(args, ctx, runtime.sessionId, memoryCall(runtime), options.memoryModel, retrieveGeneral);
       } catch (error) {
         if (startFailure && ["on", "enable"].includes(command)) {
           ctx.ui.notify(startFailure, "warning");

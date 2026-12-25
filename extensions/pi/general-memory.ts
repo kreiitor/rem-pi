@@ -1,9 +1,10 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { reviewReading, type collectEpisode } from "./episode.ts";
-import { memoryEndpoint, numberSetting, validatedMemoryUrl, type MemoryModel } from "./memory-model.ts";
+import { memoryEndpoint, serviceUrl, validatedMemoryUrl, type MemoryModel } from "./memory-model.ts";
+import { numberSetting } from "./settings.ts";
 
 type JsonObject = Record<string, unknown>;
-type EngineCall = (operation: string, payload: JsonObject) => Promise<JsonObject>;
+export type EngineCall = (operation: string, payload: JsonObject) => Promise<JsonObject>;
 type BranchEntry = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>[number];
 export type GeneralDelivery = { ref: string; after_entry: string; withheld_after_entry?: string };
 export type RecallCard = {
@@ -29,7 +30,7 @@ export function configuredSemanticRecall(env = process.env): SemanticRecall | un
   const endpoint = separateEndpoint || memoryEndpoint(env);
   if (!endpoint) throw new Error("Set REM_MEMORY_EMBED_BASE_URL or REM_MEMORY_BASE_URL for semantic recall.");
   const { url } = validatedMemoryUrl(endpoint, env.REM_MEMORY_ALLOW_REMOTE === "1");
-  url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/(?:chat\/completions|responses|embeddings)$/, "") + "/embeddings";
+  serviceUrl(url, "embeddings");
   const sharedModel = separateEndpoint ? undefined : env.REM_MEMORY_MODEL ?? env.REM_LOCAL_MEMORY_MODEL;
   const model = (env.REM_MEMORY_EMBED_MODEL ?? sharedModel)?.trim();
   if (!model) throw new Error("Set REM_MEMORY_EMBED_MODEL to the embedding service's model ID.");
