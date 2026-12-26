@@ -19,6 +19,7 @@ MEMORY_OPERATIONS = {
     "vector_cache": vector_cache,
     "capture_memory": project_memory.capture_memory,
     "save_general_drafts": general_memory.save_drafts,
+    "open_question": general_memory.open_question,
     "compare_general": memory_review.compare_general,
     "review_general_draft": general_memory.review_draft,
     "recall_general": memory_recall.recall_general,

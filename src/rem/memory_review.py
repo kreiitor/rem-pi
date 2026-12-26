@@ -28,7 +28,10 @@ def compare_general(store, session, payload, config):
     if card.get("context", {}) != episode.get("context", {}):
         return {}
     previous = card.get("reading")
-    if not previous or previous["tool"] != reading["tool"] or previous["label_digest"] != reading["label_digest"]:
+    if previous:
+        if previous["tool"] != reading["tool"] or previous["label_digest"] != reading["label_digest"]:
+            return {}
+    elif card["kind"] != "uncertainty" or card.get("origin", {}).get("tool") != reading["tool"]:
         return {}
     # Replaying an earlier tool result must never invalidate a newer review.
     require_fresh_sources(episode, revision_history(db, active["card"]), {entry}, card["kind"])
@@ -45,18 +48,21 @@ def compare_general(store, session, payload, config):
         db.execute("UPDATE rem_general_drafts SET state='superseded', reviewed_at=? WHERE id=?", (now(), pending["id"]))
         db.execute("UPDATE rem_reading_reviews SET pending=NULL WHERE version=?", (version,))
         store.audit(session, None, "reading_superseded", draft=pending["id"], episode=episode["id"])
-    if previous["value"] == reading["value"]:
+    if previous and previous["value"] == reading["value"]:
         return {}
     # Leave proposed or manually authored changes under the user's control.
     if db.execute("SELECT 1 FROM rem_general_drafts WHERE replaces=? AND (state='pending' OR episode=?)",
                   (version, episode["id"])).fetchone():
         return {}
-    statement = replace_reading(card, previous["value"], reading["value"])
-    if not statement:
-        return {}
-    candidate = {key: card[key] for key in ("kind", "scope", "verify", "terms")}
-    if "unknown" in card:
-        candidate["unknown"] = card["unknown"]
+    candidate = {key: card[key] for key in ("kind", "scope", "verify", "terms", "unknown", "decision") if key in card}
+    if previous:
+        statement = replace_reading(card, previous["value"], reading["value"])
+        if not statement:
+            return {}
+    else:
+        # A first reading establishes what the tool returned, not the cause or the default.
+        candidate.update(kind="belief", scope="First tool result in this request. Check for pre-existing overrides.")
+        statement = f"Observed {reading['tool']} = {reading['value']}."
     candidate.update(statement=statement, entries=[entry])
     saved = save_drafts(store, session, {
         "token": payload["token"], "episode": episode["id"], "reading": payload["reading"],

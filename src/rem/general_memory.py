@@ -1,5 +1,6 @@
 """Draft, publish and restore versioned project cards in one database transaction."""
 import json
+import re
 
 from .domain import RemError, digest, identifier, json_text, now, ref_number, require_memory_mode
 from .episodes import get_episode
@@ -50,7 +51,11 @@ CREATE TABLE IF NOT EXISTS rem_probe_reviews (
 """
 
 KINDS = {"belief", "skill", "intention", "uncertainty"}
+EPISODE_ONLY = {"repository", "state", "one_off", "unquoted_intent"}
+# These Pi tools can show what is in the checkout, but cannot demonstrate a working procedure.
+PI_FILE_TOOLS = {"read", "grep", "find", "ls"}
 MAX_INHERITED_TERMS = 24
+DECISION_LIMIT = 240
 
 
 def index_pending_readings(db):
@@ -62,7 +67,7 @@ def index_pending_readings(db):
                             WHERE d.state='pending' AND d.model='rem-local' AND r.version IS NULL
                             ORDER BY u.sequence DESC""")
     for draft in pending.fetchall():
-        if json.loads(draft["body"]).get("origin", {}).get("method") == "reading_change":
+        if json.loads(draft["body"]).get("origin", {}).get("method") in ("reading_change", "question_answer"):
             db.execute("INSERT OR IGNORE INTO rem_reading_reviews(version,sequence,pending) VALUES (?,?,?)",
                        (draft["replaces"], draft["sequence"], draft["id"]))
 
@@ -118,7 +123,7 @@ def card_record(row):
 
 def _review_context(db, row, episode):
     body = json.loads(row["body"])
-    fields = ("statement", "scope", "verify", "terms", "context", "failure_entries", "unknown")
+    fields = ("kind", "decision", "statement", "scope", "verify", "terms", "context", "failure_entries", "unknown")
     previous = None
     if row["replaces"]:
         old = get_version(db, f"gm{row['replaces']}")
@@ -131,7 +136,7 @@ def _review_context(db, row, episode):
         "previous": previous,
         "changed": [key for key in fields if previous and previous.get(key) != body.get(key)],
         **review_evidence(episode, body),
-        "review": "Check the cited result against the claim, scope and verification order in the original session.",
+        "review": "What would this change next time? Check the original evidence, scope, exceptions and verification order before approving.",
     }
 
 
@@ -146,7 +151,52 @@ def reviewed_head(db, probe):
     ).fetchone()
 
 
-def save_drafts(store, session, payload, config, *, comparison=False, probe_source=None, consolidation=None):
+def _retention_reason(candidate):
+    """Return a short reason for leaving this item in the episode only."""
+    route = candidate.get("retention")
+    if isinstance(route, str) and route in EPISODE_ONLY:
+        return route
+    if route != "experience":
+        return "missing_retention"
+    if not candidate.get("decision"):
+        return "missing_decision"
+    if not isinstance(candidate.get("kind"), str) or candidate["kind"] not in KINDS:
+        return "invalid_kind"
+    decision = short_text(candidate["decision"], DECISION_LIMIT).casefold()
+    if any(isinstance(candidate.get(key), str) and decision == candidate[key].strip().casefold()
+           for key in ("statement", "verify")):
+        return "missing_decision"
+    return None
+
+
+def _check_revision_kind(previous, kind):
+    if previous and previous["kind"] != kind and {previous["kind"], kind} != {"belief", "uncertainty"}:
+        raise RemError("REVISION_KIND_MISMATCH")
+
+
+def open_question(store, session, payload, config):
+    """The user supplies the question. The episode supplies context, never an answer."""
+    require_memory_mode(config)
+    episode = get_episode(store.db, {"token": payload["token"], "id": payload.get("episode")})
+    subject = short_text(payload.get("subject"), 40)
+    check = short_text(payload.get("check"), 500)
+    origin = {"actor": "user", "method": "question", "session_id": session}
+    if check.startswith("@"):
+        tool = check[1:]
+        if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,79}", tool) or tool.startswith("rem_") or tool in PI_FILE_TOOLS:
+            raise RemError("INVALID_VERIFIER")
+        origin["tool"] = tool
+        check = f"If permitted, call `{tool}` with no arguments before other actions. Check for pre-existing overrides."
+    candidate = {
+        "retention": "experience", "kind": "uncertainty", "statement": "Unresolved: " + subject,
+        "decision": payload.get("decision"), "scope": "When revisiting " + subject,
+        "verify": check, "terms": [subject], "entries": [episode["entries"][0]["entry_id"]],
+    }
+    return save_drafts(store, session, {"token": payload["token"], "episode": episode["id"], "model": "manual",
+                       "candidates": [candidate]}, config, question=origin)
+
+
+def save_drafts(store, session, payload, config, *, comparison=False, probe_source=None, consolidation=None, question=None):
     require_memory_mode(config)
     db = store.db
     episode = get_episode(db, {"token": payload["token"], "id": payload.get("episode")})
@@ -183,23 +233,29 @@ def save_drafts(store, session, payload, config, *, comparison=False, probe_sour
     previous_body = json.loads(previous["body"]) if previous is not None else None
     if previous_body and previous_body.get("probe") and not probe_source:
         raise RemError("PROBE_MEASUREMENT_REQUIRED")
+    if previous_body and previous_body.get("origin", {}).get("tool") and not comparison:
+        raise RemError("QUESTION_MEASUREMENT_REQUIRED")
     if previous_body and not probe_source and previous_body.get("context", {}) != episode.get("context", {}):
         raise RemError("DIFFERENT_CONTEXT")
-    if previous is not None:
-        if len(candidates) > 1:
-            raise RemError("REVISION_TOO_MANY_CANDIDATES")
-        history = revision_history(db, previous["card"])
-    drafts = []
-    for candidate in candidates:
-        if not isinstance(candidate, dict) or set(candidate) - {"failure_entries", "unknown"} != {
+    history = revision_history(db, previous["card"]) if previous else (set(), set())
+    generated_locally = bool(probe_source or consolidation or comparison)
+    drafts, skipped = [], []
+    for index, candidate in enumerate(candidates):
+        if not isinstance(candidate, dict):
+            raise RemError("INVALID_CANDIDATE")
+        if not generated_locally:
+            reason = _retention_reason(candidate)
+            if reason:
+                skipped.append({"index": index, "reason": reason})
+                continue
+        if set(candidate) - {"failure_entries", "unknown", "retention", "decision"} != {
             "kind", "statement", "scope", "verify", "terms", "entries"
         }:
             raise RemError("INVALID_CANDIDATE")
         kind, terms, refs = candidate["kind"], candidate["terms"], candidate["entries"]
         if not isinstance(kind, str) or kind not in KINDS:
             raise RemError("INVALID_CANDIDATE")
-        if previous_body is not None and kind != previous_body["kind"]:
-            raise RemError("REVISION_KIND_MISMATCH")
+        _check_revision_kind(previous_body, kind)
         if not isinstance(terms, list) or not 1 <= len(terms) <= 6:
             raise RemError("INVALID_CANDIDATE")
         terms = list(dict.fromkeys(short_text(term, 40) for term in terms))
@@ -214,14 +270,24 @@ def save_drafts(store, session, payload, config, *, comparison=False, probe_sour
             or kind in ("belief", "skill") and not set(refs) & evidence
         ):
             raise RemError("INVALID_PROPOSAL_SOURCE")
-        require_fresh_sources(episode, history if previous is not None else (set(), set()), refs, kind,
-                       call_entry if proposal is not None else None)
+        tools = require_fresh_sources(episode, history, refs, kind, call_entry if proposal is not None else None)
+        if kind == "intention":
+            user = episode["entries"][0]
+            if user["entry_id"] not in refs or (user["entry_id"], user["timestamp"]) in history[1]:
+                raise RemError("USER_INTENT_REQUIRED")
+        if not generated_locally and kind in ("belief", "skill") and tools <= PI_FILE_TOOLS:
+            skipped.append({"index": index, "reason": "repository"})
+            continue
+        if previous and drafts:
+            raise RemError("REVISION_TOO_MANY_CANDIDATES")
         body = {
             "kind": kind, "statement": short_text(candidate["statement"], 280),
-            "scope": short_text(candidate["scope"], 160),
+            "scope": short_text(candidate["scope"], 240),
             "verify": short_text(candidate["verify"], 500), "terms": terms,
             "sources": [{"entry_id": ref, "role": roles[ref]} for ref in roles if ref in refs],
         }
+        if "decision" in candidate:
+            body["decision"] = short_text(candidate["decision"], DECISION_LIMIT)
         if episode.get("context") and not probe_source:
             body["context"] = episode["context"]
         failures = candidate.get("failure_entries", [])
@@ -230,8 +296,9 @@ def save_drafts(store, session, payload, config, *, comparison=False, probe_sour
             raise RemError("INVALID_EVIDENCE_REFERENCE")
         if failures:
             errors = {step["result"]["entry_id"] for step in episode["tool_steps"]
-                      if step["call"] and step["result"] and step["result"]["is_error"]}
-            if not set(failures) <= errors - private_results:
+                      if step["call"] and step["result"] and step["result"]["is_error"]
+                      and (proposal is None or order[step["result"]["entry_id"]] < order[call_entry])}
+            if not set(failures) <= errors - private_results or set(failures) & set(refs):
                 raise RemError("INVALID_EVIDENCE_REFERENCE")
             body["failure_entries"] = failures
         if "unknown" in candidate:
@@ -247,7 +314,8 @@ def save_drafts(store, session, payload, config, *, comparison=False, probe_sour
         if comparison:
             if "reading" not in body:
                 return {"episode": episode["id"], "drafts": []}
-            body["origin"] = {"actor": "rem", "method": "reading_change", "session_id": session,
+            method = "question_answer" if previous_body["kind"] == "uncertainty" else "reading_change"
+            body["origin"] = {"actor": "rem", "method": method, "session_id": session,
                               "result_entry_id": payload["reading"]["entry"]}
         if probe_source:
             body["probe"] = probe_binding(probe_source)
@@ -255,6 +323,8 @@ def save_drafts(store, session, payload, config, *, comparison=False, probe_sour
                               "observation": probe_source["id"], "result_entry_id": probe_source["result_entry_id"]}
         if consolidation:
             body["origin"] = consolidation
+        if question:
+            body["origin"] = question
         # Identical proposals from the same episode are one candidate even if generated twice.
         identity = [episode["id"], replaces, body]
         if proposal is not None:
@@ -269,7 +339,10 @@ def save_drafts(store, session, payload, config, *, comparison=False, probe_sour
         )
         row = db.execute("SELECT id,state,body FROM rem_general_drafts WHERE fingerprint=?", (fingerprint,)).fetchone()
         drafts.append({"id": f"draft{row['id']}", "state": row["state"], **json.loads(row["body"])})
-    return {"episode": episode["id"], "drafts": drafts}
+    result = {"episode": episode["id"], "drafts": drafts}
+    if skipped:
+        result["skipped"] = skipped
+    return result
 
 
 def review_draft(store, session, payload, config):
@@ -281,8 +354,12 @@ def review_draft(store, session, payload, config):
             """SELECT id,episode,body FROM rem_general_drafts
                WHERE state='pending' ORDER BY id DESC LIMIT 10"""
         )
-        return {"pending": [{"id": f"draft{row['id']}", "episode": row["episode"],
-                             "statement": json.loads(row["body"])["statement"]} for row in rows]}
+        pending = []
+        for row in rows:
+            body = json.loads(row["body"])
+            pending.append({"id": f"draft{row['id']}", "episode": row["episode"], "kind": body["kind"],
+                            "statement": body["statement"], "decision": body.get("decision")})
+        return {"pending": pending}
     draft = identifier(payload.get("id"))
     row = db.execute("SELECT * FROM rem_general_drafts WHERE id=?", (ref_number("draft", draft),)).fetchone()
     if not row:
@@ -309,6 +386,8 @@ def review_draft(store, session, payload, config):
         if not skill_supported(db, body):
             raise RemError("STALE_REVISION")
         old = active_version(db, f"gm{row['replaces']}") if row["replaces"] else None
+        if old:
+            _check_revision_kind(json.loads(old["body"]), body["kind"])
         episode = get_episode(db, {"token": None, "id": row["episode"]})
         if probe:
             track = reviewed_head(db, probe["id"])
@@ -339,7 +418,7 @@ def review_draft(store, session, payload, config):
             db.execute("UPDATE rem_probe_reviews SET card=? WHERE probe=?", (card, probe["id"]))
     if probe:
         db.execute("UPDATE rem_probe_reviews SET pending=NULL WHERE pending=?", (row["id"],))
-    if body.get("origin", {}).get("method") == "reading_change":
+    if body.get("origin", {}).get("method") in ("reading_change", "question_answer"):
         db.execute("UPDATE rem_reading_reviews SET pending=NULL WHERE pending=?", (row["id"],))
     db.execute("UPDATE rem_general_drafts SET state=?,published=?,reviewed_at=? WHERE id=?",
                (state, published, now(), row["id"]))

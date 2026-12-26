@@ -92,9 +92,10 @@ def candidate_routes(query, cards, semantic=(), threshold=SEMANTIC_THRESHOLD, ma
         statement = card["statement"]
         scope = card.get("scope", "")
         aliases = ("default", "默认") if IMPLICIT_SETTING.search(statement + " " + scope) else ()
-        statements[ref] = terms(statement, STOP_WORDS) | set(aliases)
+        decision = card.get("decision", "")
+        statements[ref] = terms(statement, STOP_WORDS) | terms(decision, STOP_WORDS) | set(aliases)
         procedures[ref] = terms(card.get("verify", ""), STOP_WORDS)
-        document = " ".join([statement, scope, card.get("verify", ""), *cues, *aliases])
+        document = " ".join([statement, decision, scope, card.get("verify", ""), *cues, *aliases])
         documents[ref] = Counter(tokens(document, STOP_WORDS))
         card_ids = set(IDENTIFIER.findall(document.casefold()))
         if query_ids & card_ids:

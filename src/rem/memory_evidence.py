@@ -21,6 +21,7 @@ def revision_history(db, card):
 
 
 def require_fresh_sources(episode, history, refs, kind, proposal_entry=None):
+    """Return only tools whose cited call and result are both new to this card."""
     used_episodes, used_origins = history
     if episode["id"] in used_episodes:
         raise RemError("REVISION_REUSES_EPISODE")
@@ -29,17 +30,20 @@ def require_fresh_sources(episode, history, refs, kind, proposal_entry=None):
     cutoff = len(order) if proposal_entry is None else order.get(proposal_entry, -1)
     fresh = {item["entry_id"] for item in episode["entries"]
              if (item["entry_id"], item["timestamp"]) not in used_origins}
-    if kind in ("intention", "uncertainty") and all(item["role"] != "toolResult" for item in cited):
-        if any(item["role"] == "user" and item["entry_id"] in fresh for item in cited):
-            return
+    user_cited = any(item["role"] == "user" and item["entry_id"] in fresh for item in cited)
+    if user_cited and kind in ("intention", "uncertainty") and all(item["role"] != "toolResult" for item in cited):
+        return set()
     # The very same observation must be paired, successful, cited and new.
+    tools = set()
     for step in episode["tool_steps"]:
         call, result = step["call"], step["result"]
         if not call or not result or result["is_error"] or step["tool_name"] in ("rem_checkpoint", "rem_propose_memory"):
             continue
         if (result["entry_id"] in refs and result["entry_id"] in fresh and call["entry_id"] in fresh
                 and order[call["entry_id"]] < order[result["entry_id"]] < cutoff):
-            return
+            tools.add(step["tool_name"])
+    if tools:
+        return tools
     if used_episodes:
         raise RemError("REVISION_REQUIRES_NEW_SOURCE")
     raise RemError("SUCCESSFUL_TOOL_EVIDENCE_REQUIRED")
@@ -105,7 +109,8 @@ def replace_reading(card, old, new):
     occurrences = list(literal.finditer(statement))
     if len(occurrences) != 1 or statement[occurrences[0].end():] not in ("", ".", "。"):
         return None
-    if any(literal.search(field) for field in (card["scope"], card["verify"], *card["terms"])):
+    if any(literal.search(field) for field in (card["scope"], card["verify"], card.get("decision", ""),
+                                             card.get("unknown", ""), *card["terms"])):
         return None
     prefix = statement[:occurrences[0].start()]
     if not re.search(r"(?:[=:：]|\b(?:is|was|measured|observed|returns|selected)|为|是) *$", prefix, re.I):
@@ -115,6 +120,8 @@ def replace_reading(card, old, new):
 
 
 def observation_tool(db, card, episodes):
+    if card["kind"] == "uncertainty" and card.get("origin", {}).get("method") == "question":
+        return card["origin"].get("tool")
     if card["kind"] != "belief":
         return None
     ep = card["episode"]

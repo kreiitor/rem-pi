@@ -25,7 +25,7 @@ def relationship(left, right):
         return 'verify_both'
     if left.get('failure_entries') or right.get('failure_entries'):
         return 'compare_evidence'
-    if same_check and all(left.get(key) == right.get(key) for key in ('terms', 'unknown', 'reading', 'previous_terms')):
+    if same_check and all(left.get(key) == right.get(key) for key in ('decision', 'terms', 'unknown', 'reading', 'previous_terms')):
         return 'duplicate'
     return 'compare_evidence'
 
@@ -49,7 +49,7 @@ def _procedure(first, second, lineages):
         return None
     if any(card.get("probe") or card.get("origin", {}).get("method") == "dream_skill" for card in (first, second)):
         return None
-    if any(first.get(key) != second.get(key) for key in ("context", "scope", "verify", "statement", "reading")):
+    if any(first.get(key) != second.get(key) for key in ("context", "decision", "scope", "verify", "statement", "reading")):
         return None
     session_a, evidence_a, tools_a = lineages[first["id"]]
     session_b, evidence_b, tools_b = lineages[second["id"]]
@@ -78,6 +78,8 @@ def _propose(store, session, config, first, second):
                  "scope": first["scope"], "verify": first["verify"], "terms": first["terms"],
                  "entries": [item["entry_id"] for item in first["sources"]],
                  "failure_entries": first.get("failure_entries", [])}
+    if "decision" in first:
+        candidate["decision"] = first["decision"]
     if procedure["exceptions"] or first.get("unknown") or second.get("unknown"):
         candidate["unknown"] = "Inspect exceptions and untested conditions on " + ", ".join(procedure["versions"]) + "."
     saved = save_drafts(store, session, {"token": None, "model": "rem-local", "episode": first["episode"],

@@ -43,8 +43,12 @@ type RecallRef = { id: string; probe: string; scope: string; action?: "baseline"
 type JsonObject = Record<string, unknown>;
 type EngineCall = (operation: string, payload: JsonObject) => Promise<JsonObject>;
 type ToolStep = ReturnType<typeof collectEpisode>["tool_steps"][number];
+type ProposalSource = { entry_id: string; tool: string; call_id: string };
 export type MemoryProposal = {
   kind: "belief" | "skill" | "intention" | "uncertainty";
+  decision: string;
+  failure_entries?: string[];
+  unknown?: string;
   statement: string; scope: string; verify: string; terms: string[]; entries: string[];
 };
 
@@ -77,6 +81,7 @@ export class ProjectMemoryTurn {
   private generalDeliveries: GeneralDelivery[] = [];
   private proposals = new Map<string, { candidate: MemoryProposal; replaces?: string }>();
   readonly proposalErrors: string[] = [];
+  readonly skippedProposals: string[] = [];
   readonly reviewDrafts: string[] = [];
   private readonly prompt: string;
   private readonly previousAssistant: string | undefined;
@@ -208,12 +213,14 @@ export class ProjectMemoryTurn {
     const previous = this.previousAssistant ? branch.findIndex((entry) => entry.id === this.previousAssistant) : -1;
     if (start < 0 || start <= previous || (this.previousAssistant && previous < 0)) throw new Error("No current user request.");
     const episode = collectEpisode(branch.slice(start));
-    const results = episode.tool_steps.flatMap((step) => (
-      step.call && step.result && !step.result.is_error && !["rem_propose_memory", "rem_checkpoint"].includes(step.tool_name)
-        ? [{ entry_id: step.result.entry_id, tool: step.tool_name, call_id: step.call_id }]
-        : []
-    )).slice(-24);
-    return { user: episode.entries[0].entry_id, results };
+    const results: ProposalSource[] = [];
+    const failures: ProposalSource[] = [];
+    for (const step of episode.tool_steps) {
+      if (!step.call || !step.result || ["rem_propose_memory", "rem_checkpoint"].includes(step.tool_name)) continue;
+      const target = step.result.is_error ? failures : results;
+      target.push({ entry_id: step.result.entry_id, tool: step.tool_name, call_id: step.call_id });
+    }
+    return { user: episode.entries[0].entry_id, results: results.slice(-24), failures: failures.slice(-6) };
   }
 
   markGeneralWithheld(ref: string, resultEntry: string) {
@@ -317,10 +324,14 @@ export class ProjectMemoryTurn {
       const proposal = this.proposals.get(step.call_id);
       if (!proposal || step.tool_name !== "rem_propose_memory" || !step.call || !step.result || step.result.is_error) continue;
       try {
-        await call("save_general_drafts", {
+        const result = await call("save_general_drafts", {
           episode: saved.id, proposal_call: step.call_id, model: "pi-agent", reading,
-          candidates: [proposal.candidate], replaces: proposal.replaces,
+          candidates: [{ ...proposal.candidate, retention: "experience" }], replaces: proposal.replaces,
         });
+        for (const item of (result.skipped ?? []) as { reason: string }[]) this.skippedProposals.push(item.reason);
+        for (const item of result.drafts as { id: string; state: string }[]) {
+          if (item.state === "pending") this.reviewDrafts.push(item.id);
+        }
       } catch (error) {
         // A stale replacement must not roll back the episode or its other drafts.
         this.proposalErrors.push(error instanceof Error ? error.message : "unknown error");

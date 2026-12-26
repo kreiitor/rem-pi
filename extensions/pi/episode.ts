@@ -17,6 +17,18 @@ type ToolStep = {
 
 type BranchEntry = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>[number];
 
+export function quotedIntentScope(entries: BranchEntry[], id: string, statement: unknown, scope: unknown) {
+  if (typeof statement !== "string" || !statement.trim() || typeof scope !== "string" || !scope.trim()) return;
+  const entry = entries.find((entry) => entry.id === id);
+  if (entry?.type !== "message" || entry.message.role !== "user") return;
+  const { content } = entry.message;
+  const text = typeof content === "string" ? content : content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
+  if (!text.includes(statement.trim())) return;
+  if (text.includes(scope.trim())) return scope.trim();
+  // Never replace an omitted qualification with a model's broader paraphrase.
+  if (text.trim() === statement.trim()) return "Only as stated in the complete user request quoted above.";
+}
+
 export function reviewReading(branch: BranchEntry[], episode: { tool_steps: ToolStep[] }) {
   const trusted = reviewTools();
   if (!trusted.length) return;

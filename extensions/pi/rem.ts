@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { RemClient, repositoryIdFor, type ClientOptions } from "./client.ts";
 import { Type } from "typebox";
 import { memoryCommand } from "./commands.ts";
+import { quotedIntentScope } from "./episode.ts";
 import { engineTimeouts, reviewTools, semanticLimits, taskCheckpointsEnabled } from "./settings.ts";
 import {
   configuredSemanticRecall, formatGeneralRecall, generalObservations, recallGeneral,
@@ -189,12 +190,15 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
     pi.registerTool({
       name: "rem_propose_memory",
       label: "Propose REM memory",
-      description: "List citable entries from the current run with no arguments, or propose one reviewable memory draft using those entry IDs. If fresh evidence changes an approved note, cite the observation and set replaces to that note's ID. Describe the conditions of the new measurement in scope. Keep still-valid verification prerequisites, action order and search cues for the same subject. Leave the note alone when the evidence does not support a change.",
+      description: "Call with no arguments for citable entries and failures. Propose a reviewable experience only if it changes a future decision. Skip facts available from the repository, transient readings and one-off requests. State the choice in decision, without the answer. For intentions cite the user, quote their instruction in statement and quote the trigger in scope. Beliefs and skills need a successful observation beyond file inspection. Cite failures separately in failure_entries and untested boundaries in unknown. Use replaces with fresh evidence, including to resolve or reopen a question. Preserve scope, verification order and search cues.",
       parameters: Type.Object({
         candidate: Type.Optional(Type.Object({
           kind: Type.Union([Type.Literal("belief"), Type.Literal("skill"), Type.Literal("intention"), Type.Literal("uncertainty")]),
           statement: Type.String({ minLength: 1, maxLength: 280 }),
-          scope: Type.String({ minLength: 1, maxLength: 160 }),
+          decision: Type.String({ minLength: 1, maxLength: 240 }),
+          unknown: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
+          failure_entries: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 80 }), { maxItems: 3 })),
+          scope: Type.String({ minLength: 1, maxLength: 240 }),
           verify: Type.String({ minLength: 1, maxLength: 500 }),
           terms: Type.Array(Type.String({ minLength: 1, maxLength: 40 }), { minItems: 1, maxItems: 6 }),
           entries: Type.Array(Type.String({ minLength: 1, maxLength: 80 }), { minItems: 1, maxItems: 6 }),
@@ -216,8 +220,18 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
         }
         const allowed = new Set(sources.results.map((source) => source.entry_id));
         if (candidate.kind === "intention" || candidate.kind === "uncertainty") allowed.add(sources.user);
+        let proposal = candidate;
+        if (candidate.kind === "intention") {
+          const scope = quotedIntentScope(ctx.sessionManager.getBranch(), sources.user, candidate.statement, candidate.scope);
+          if (!scope || !candidate.entries.includes(sources.user)) {
+            throw new Error("For an intention, quote the user instruction in statement and its recurring trigger in scope. Cite the user.");
+          }
+          proposal = { ...candidate, scope, entries: [sources.user] };
+        }
         if (!candidate.entries.every((entry) => allowed.has(entry))) throw new Error("Cite eligible entries from the current run.");
-        active.projectMemory.queueProposal(id, candidate, replaces);
+        const failures = new Set(sources.failures.map((source) => source.entry_id));
+        if (candidate.failure_entries?.some((entry) => !failures.has(entry))) throw new Error("Cite only reported failures from this run.");
+        active.projectMemory.queueProposal(id, proposal, replaces);
         return { content: [{ type: "text", text: "Proposal queued for source validation and human review after this run." }], details: {} };
       },
     });
@@ -329,7 +343,7 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
               verify: card.verify, observation_entry: observed }));
           }
           const review = notices.length ? [
-            "REM withheld prior beliefs after a result from their named verifier. Check the result, scope and operation order. If rem_propose_memory is enabled, calling it without arguments shows the prior statements for comparison and citable entries.",
+            "REM withheld prior beliefs or open questions after a result from their named verifier. Check the result, scope and operation order. If rem_propose_memory is enabled, calling it without arguments shows the previous notes and citable entries.",
             ...notices,
           ].join("\n") : "";
           generalHint = [formatGeneralRecall(remaining).content, review].filter(Boolean).join("\n\n");
@@ -400,7 +414,10 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
           token: active.token, ...payload,
         }, active.sessionId), active.turnId);
         for (const draft of active.projectMemory.reviewDrafts) {
-          ctx.ui.notify(`REM recorded a measurement for review. Inspect /rem draft ${draft} before publishing.`);
+          ctx.ui.notify(`REM has a pending draft. Inspect /rem draft ${draft} before publishing.`);
+        }
+        if (active.projectMemory.skippedProposals.length) {
+          ctx.ui.notify("REM kept the episode without a draft: " + active.projectMemory.skippedProposals.join(", "));
         }
         if (active.projectMemory.proposalErrors.length) {
           ctx.ui.notify("REM rejected a queued proposal: " + active.projectMemory.proposalErrors.join(", "), "warning");
@@ -504,12 +521,17 @@ export function registerRem(pi: ExtensionAPI, options: RemOptions = {}) {
         if (startFailure && ["on", "enable"].includes(command)) {
           ctx.ui.notify(startFailure, "warning");
         } else if (error instanceof Error && ["status", "check", "probes", "capture", "episode", "recall", "why", "forget",
-          "sources", "distill", "rewrite", "dream", "drafts", "draft", "approve", "reject", "restore", "task", "cache"].includes(command)) {
+          "sources", "question", "distill", "rewrite", "dream", "drafts", "draft", "approve", "reject", "restore", "task", "cache"].includes(command)) {
           const messages: Record<string, string> = {
             INVALID_CONTEXT: "REM_CONTEXT must be a JSON object of up to eight short, non-sensitive labels.",
             DIFFERENT_CONTEXT: "The observed contexts differ. Distill a separate card instead of replacing this one.",
             REVISION_REUSES_EPISODE: "This episode already appears in the card's version history. Use fresh evidence or explicitly restore a historical version.",
             REVISION_REQUIRES_NEW_SOURCE: "The candidate needs a new cited tool result or user observation. Copied evidence does not count.",
+            USER_INTENT_REQUIRED: "An intention needs a direct user entry from this episode.",
+            INVALID_VERIFIER: "Use a named, read-only measurement tool or supply a plain verification step.",
+            INVALID_CANDIDATE: "Check the draft fields and lengths. Use one-line text, a subject up to 40 characters, decision and scope up to 240 each, statement up to 280 and verification up to 500.",
+            QUESTION_MEASUREMENT_REQUIRED: "This question needs a fresh result from its named verifier as the first action in a new request.",
+            SUCCESSFUL_TOOL_EVIDENCE_REQUIRED: "A belief or skill needs a paired, successful tool observation. Keep an unanswered question open.",
             RESTORE_REQUIRES_HISTORICAL_VERSION: "Choose an earlier approved version of this card to restore.",
             STALE_REVISION: "Check the card's current version with /rem why before changing it.",
             PROBE_SCOPE_CHANGED: "The probe or its files changed. Measure again before approving this baseline.",

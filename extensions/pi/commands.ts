@@ -4,7 +4,7 @@ import { distillEpisode, episodeSources, previewRecallCard, type EngineCall, typ
 import { configuredMemoryModel, type MemoryModel } from "./memory-model.ts";
 import { conditions, probeScopes, reviewEnvironment } from "./probes.ts";
 import { recallProjectMemory } from "./project-memory.ts";
-import { memoryFeatures, taskCheckpointsEnabled } from "./settings.ts";
+import { memoryFeatures, reviewTools, taskCheckpointsEnabled } from "./settings.ts";
 
 type JsonObject = Record<string, unknown>;
 type Recall = (prompt: string, call: EngineCall, diagnostics: boolean) => ReturnType<typeof recallGeneral>;
@@ -86,6 +86,20 @@ export async function memoryCommand(args: string, ctx: ExtensionContext, session
     ctx.ui.notify(JSON.stringify(episodeSources(ctx, episode), null, 2));
     return;
   }
+  if (command === "question") {
+    const parts = args.trim().slice(command.length).split("|").map((part) => part.trim());
+    if (!ctx.isIdle() || parts.length !== 3 || parts.some((part) => !part)) {
+      throw new Error("Use /rem question <subject> | <decision> | <check or @tool> after the task settles.");
+    }
+    const [subject, decision, check] = parts;
+    if (check.startsWith("@") && !reviewTools().includes(check.slice(1))) {
+      throw new Error("Use a tool listed in REM_REVIEW_TOOLS or write a plain verification step.");
+    }
+    const { saved } = await saveLatestEpisode(ctx, call);
+    const result = await call("open_question", { episode: saved.id, subject, decision, check });
+    ctx.ui.notify(JSON.stringify(result, null, 2));
+    return;
+  }
   if (command === "distill" || command === "rewrite") {
     if (ctx.isIdle() === false) throw new Error("Use an idle project session.");
     const [, first, second, extra] = args.trim().split(/\s+/);
@@ -115,6 +129,7 @@ export async function memoryCommand(args: string, ctx: ExtensionContext, session
     const budget = command === "draft" && !result.probe ? previewRecallCard({
       id: String(result.published ?? "gm9999999999999999999"), kind: String(result.kind),
       statement: String(result.statement), scope: String(result.scope), verify: String(result.verify),
+      decision: typeof result.decision === "string" ? result.decision : undefined,
       unknown: typeof result.unknown === "string" ? result.unknown : undefined,
     }) : undefined;
     ctx.ui.notify(JSON.stringify({ ...result, ...(budget ? { recall_budget: budget } : {}) }, null, 2));
@@ -167,5 +182,5 @@ export async function memoryCommand(args: string, ctx: ExtensionContext, session
     ctx.ui.notify(JSON.stringify(receipt));
     return;
   }
-  ctx.ui.notify("Usage: /rem setup | /rem on | /rem off | /rem probes | /rem capture | /rem episode <id> | /rem recall <task> | /rem why <id> | /rem forget <id> | /rem sources epN | /rem distill [epN] | /rem dream | /rem drafts | /rem draft draftN | /rem approve draftN | /rem reject draftN | /rem rewrite gmN [epN] | /rem restore <historical gmN> <current gmN> | /rem status | /rem check");
+  ctx.ui.notify("Usage: /rem setup | /rem on | /rem off | /rem probes | /rem capture | /rem episode <id> | /rem recall <task> | /rem why <id> | /rem forget <id> | /rem sources epN | /rem distill [epN] | /rem dream | /rem drafts | /rem draft draftN | /rem approve draftN | /rem reject draftN | /rem rewrite gmN [epN] | /rem restore <historical gmN> <current gmN> | /rem status | /rem check\n/rem question <subject> | <decision> | <check or @tool>");
 }

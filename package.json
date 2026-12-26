@@ -1,6 +1,6 @@
 {
   "name": "rem-pi-integration",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Evidence-backed project memory for the Pi coding agent",

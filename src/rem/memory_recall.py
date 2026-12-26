@@ -100,7 +100,10 @@ def _approved_cards(db, before=None, limit=-1):
         if not skill_supported(db, card):
             continue
         if row["pending"]:
-            card["statement"] = "A conflicting measurement is awaiting review. Verify the current value before use."
+            if card["kind"] == "uncertainty":
+                card["statement"] = "A first reading is awaiting review. The question is still open."
+            else:
+                card["statement"] = "A conflicting measurement is awaiting review. Verify the current value before use."
             card["pending_measurement"] = True
         yield card
         # Derived skills with stale parents must not consume a page slot or hide older valid cards.
@@ -123,7 +126,7 @@ def _recall_summary(card, current):
                 "statement": "Conditions are unconfirmed. Verify before relying on prior observations.",
                 "scope": "Compare context labels: " + ", ".join(sorted(card.get("context", {}).keys() ^ current.keys())),
                 "verify": check}
-    return {key: card[key] for key in ("id", "kind", "statement", "scope", "verify", "unknown") if key in card}
+    return {key: card[key] for key in ("id", "kind", "statement", "decision", "scope", "verify", "unknown") if key in card}
 
 
 def general_search_page(store, session, payload, config):
